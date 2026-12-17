@@ -11,7 +11,9 @@ fn main() {
         match u {
             Ok(u) => {
                 n += 1;
-                let pose = u.hand.map_or("no hand", |h| h.pose.label()).to_string();
+                let name = |h: &Option<gesture_core::poses::Hand>| h.as_ref().map_or("no hand", |h| h.pose.label());
+                let face = u.scene.face.as_ref().map_or("no face".into(), |f| format!("face turned {:.1}", f.turn()));
+                let pose = format!("{}, {}, {face}", name(&u.scene.hand), name(&u.scene.other));
                 if pose != last { println!("frame {n}: {pose}"); last = pose }
             }
             Err(e) => { println!("{e}: {n} frames in {:.1}s", start.elapsed().as_secs_f32()); break }

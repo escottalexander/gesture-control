@@ -1,8 +1,9 @@
-//! Runs the app: takes hands from the camera, asks the controller what to do, and does it.
+//! Runs the app: takes what the camera sees, asks the controller what to do, and does it.
 use async_channel::Sender;
-use gesture_core::config::{Config, Gesture};
+use gesture_core::config::Config;
+use gesture_core::custom::{Custom, Kind, Parts, Recorder};
 use gesture_core::controller::{Controller, Effect, Reply, State, View};
-use gesture_core::poses::Hand;
+use gesture_core::poses::Scene;
 use gesture_core::recognizer::Event;
 use gesture_core::trial::{self, IdleTest, Method, Rng, Row, Trial};
 use gesture_mac::actions;
@@ -23,6 +24,8 @@ pub enum Mode {
     TryOut(String),
     Trial(Trial),
     Idle(IdleTest),
+    /// Recording a gesture of your own.
+    Create(Recorder),
 }
 
 #[derive(Clone, PartialEq)]
@@ -30,7 +33,7 @@ pub enum CameraState { Off, Starting, On, Problem(String) }
 
 pub struct Engine {
     pub ctl: Controller,
-    pub hand: Option<Hand>,
+    pub scene: Scene,
     pub mode: Mode,
     pub camera: CameraState,
     pub config_error: Option<String>,
@@ -38,6 +41,9 @@ pub struct Engine {
     /// The latest gesture, for highlighting its row.
     pub last: Option<(Event, Instant)>,
     pub results: Vec<Row>,
+    /// A gesture just recorded, with notes about it, waiting to be kept or dropped.
+    pub draft: Option<(Custom, Vec<String>)>,
+    last_failure: Option<Instant>,
     start: Instant,
     tracker: Option<Tracker>,
     /// Goes up each time the camera restarts, so late frames from the old one are ignored.
@@ -81,15 +87,14 @@ impl Engine {
             Err(e) => (Config::default(), Some(e)),
         };
         let mut me = Engine {
-            ctl: Controller::new(config), hand: None, mode: Mode::Normal, camera: CameraState::Off, config_error,
-            save_error: None, last: None, results: trial::load(&results_path()), start: Instant::now(), tracker: None,
+            ctl: Controller::new(config), scene: Scene::default(), mode: Mode::Normal, camera: CameraState::Off, config_error,
+            save_error: None, last: None, results: trial::load(&results_path()), draft: None, last_failure: None, start: Instant::now(), tracker: None,
             generation: 0, to_ui, to_worker, front: String::new(), replay,
         };
         me.start_camera(cx);
         me
     }
 
-    fn now(&self) -> f64 { self.start.elapsed().as_secs_f64() }
 
     // ---- camera ----
     pub fn start_camera(&mut self, cx: &mut Context<Self>) {
@@ -109,11 +114,10 @@ impl Engine {
     }
     pub fn stop_camera(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
-        (self.tracker, self.hand, self.camera) = (None, None, CameraState::Off);
-        if self.ctl.is_recording() { // nothing could stop the recording without a camera
-            let effects = self.ctl.on_event(Event::Fist, self.now());
-            self.carry_out(effects);
-        }
+        (self.tracker, self.scene, self.camera) = (None, Scene::default(), CameraState::Off);
+        let effects = self.ctl.release_all(); // nothing could stop a recording or a drag without a camera
+        self.carry_out(effects);
+        if matches!(self.mode, Mode::Create(_)) { self.mode = Mode::Normal }
         self.ctl.rec.awake = false;
         cx.emit(Changed);
         cx.notify();
@@ -121,10 +125,9 @@ impl Engine {
 
     // ---- the loop ----
     fn receive(&mut self, generation: u32, message: Message, cx: &mut Context<Self>) {
-        let now = self.now();
         match message {
             Message::Reply(r) => {
-                let effects = self.ctl.on_reply(r, now);
+                let effects = self.ctl.on_reply(r);
                 self.carry_out(effects);
             }
             _ if generation != self.generation => return,
@@ -137,8 +140,8 @@ impl Engine {
             Message::Hand(Ok(update)) => {
                 if self.camera != CameraState::On { self.camera = CameraState::On; cx.emit(Changed) }
                 self.watch_front_app();
-                self.hand = update.hand;
-                self.on_hand(update.at.saturating_duration_since(self.start).as_secs_f64(), cx);
+                self.scene = update.scene;
+                self.on_frame(update.at.saturating_duration_since(self.start).as_secs_f64(), cx);
                 cx.notify();
                 return;
             }
@@ -152,34 +155,46 @@ impl Engine {
         if app.bundle_id != self.front {
             self.ctl.set_front_app(&app.bundle_id, &app.name);
             self.front = app.bundle_id;
+            self.choose_gestures();
         }
     }
 
-    fn on_hand(&mut self, now: f64, cx: &mut Context<Self>) {
-        match &self.mode {
-            Mode::Normal | Mode::Idle(_) => {}
-            Mode::TryOut(bundle) => {
-                let config = &self.ctl.config;
-                self.ctl.rec.scrolling = Gesture::ALL.into_iter()
-                    .filter(|g| config.action(bundle, *g) == Some(&gesture_core::config::Action::Scroll)).collect();
+    fn on_frame(&mut self, now: f64, cx: &mut Context<Self>) {
+        if let Mode::Create(r) = &mut self.mode {
+            if let Some(s) = r.update(&self.scene, now) { actions::play(s); cx.emit(Changed) }
+            if r.done() {
+                let custom = &self.ctl.config.custom;
+                let id = custom.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+                self.draft = r.finish(id, custom);
+                self.set_mode(Mode::Normal, cx);
             }
-            Mode::Trial(t) => self.ctl.rec.scrolling = t.scrolling(),
+            return;
         }
-        for event in self.ctl.rec.update(self.hand.as_ref(), now) {
-            self.last = Some((event, Instant::now()));
-            if self.replay.is_some() { eprintln!("replay {now:.1}s: {event:?} in {}", self.front) }
+        if let Mode::Trial(t) = &self.mode { self.ctl.rec.scrolling = t.scrolling() }
+        for event in self.ctl.rec.update(&self.scene, now) {
+            let small = matches!(event, Event::Move(..) | Event::Scroll(_));
+            if !matches!(event, Event::Move(..) | Event::End(_)) { self.last = Some((event, Instant::now())) }
+            if self.replay.is_some() && !small { eprintln!("replay {now:.1}s: {event:?} in {}", self.front) }
             let sound = match &mut self.mode {
                 Mode::Normal => {
                     let effects = self.ctl.on_event(event, now);
                     self.carry_out(effects);
                     None
                 }
-                Mode::TryOut(_) => None,
+                Mode::TryOut(_) | Mode::Create(_) => None,
                 Mode::Trial(t) => t.on_event(event, now),
-                Mode::Idle(t) => { t.on_event(event); None }
+                Mode::Idle(t) => {
+                    t.on_event(event);
+                    self.ctl.rec.awake = true; // being turned off by accident is one mistake, not the end of the test
+                    None
+                }
             };
             if let Some(s) = sound { actions::play(s) }
-            if !matches!(event, Event::Scroll(_)) { cx.emit(Changed) }
+            if !small { cx.emit(Changed) }
+        }
+        if matches!(self.mode, Mode::Normal) {
+            let effects = self.ctl.tick(now);
+            self.carry_out(effects);
         }
         let finished = match &mut self.mode {
             Mode::Trial(t) => {
@@ -198,8 +213,10 @@ impl Engine {
                 Ok(None) => {}
                 Ok(Some(slow)) => { let _ = self.to_worker.send((slow, self.ctl.config.hex_path.clone())); }
                 Err(e) => {
-                    let now = self.now();
-                    let more = self.ctl.on_reply(Reply::Failed(e), now); // only ever plays a sound
+                    // Moving the cursor or scrolling would otherwise fail many times a second.
+                    if self.last_failure.is_some_and(|t| t.elapsed().as_secs() < 4) { break }
+                    self.last_failure = Some(Instant::now());
+                    let more = self.ctl.on_reply(Reply::Failed(e)); // only ever plays a sound
                     for e in more { let _ = actions::perform_now(e); }
                     break; // don't carry on with half of a sequence
                 }
@@ -209,22 +226,34 @@ impl Engine {
 
     // ---- modes ----
     pub fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
-        if self.ctl.is_recording() {
-            let effects = self.ctl.on_event(Event::Fist, self.now());
-            self.carry_out(effects);
-        }
-        let awake = matches!(mode, Mode::TryOut(_) | Mode::Trial(_));
-        (self.ctl.rec.awake, self.ctl.rec.keep_awake) = (awake, awake);
+        let effects = self.ctl.release_all();
+        self.carry_out(effects);
+        let keep = matches!(mode, Mode::TryOut(_) | Mode::Trial(_));
+        (self.ctl.rec.awake, self.ctl.rec.keep_awake) = (keep || matches!(mode, Mode::Idle(_)), keep);
         self.mode = mode;
         self.last = None;
-        let config = self.ctl.config.clone();
-        self.ctl.set_config(config); // puts back which gestures scroll
+        self.choose_gestures();
         cx.emit(Changed);
         cx.notify();
     }
+    /// Which gestures to look for, given the app in front and what we're doing.
+    fn choose_gestures(&mut self) {
+        match &self.mode {
+            Mode::TryOut(bundle) => { let b = bundle.clone(); self.ctl.watch_for(&b, true) }
+            Mode::Trial(_) => { self.ctl.watch_for("", false); self.ctl.rec.customs.clear(); self.ctl.rec.toggles.clear() }
+            _ => { let f = self.front.clone(); self.ctl.watch_for(&f, false) }
+        }
+    }
+    pub fn start_recorder(&mut self, name: &str, parts: Parts, kind: Kind, cx: &mut Context<Self>) {
+        self.draft = None;
+        self.set_mode(Mode::Create(Recorder::new(name, parts, kind)), cx);
+    }
+    pub fn keep_draft(&mut self, cx: &mut Context<Self>) {
+        if let Some((c, _)) = self.draft.take() { self.edit(cx, |config| config.custom.push(c)) }
+    }
     pub fn start_trial(&mut self, label: &str, method: Method, cx: &mut Context<Self>) {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1);
-        self.set_mode(Mode::Trial(Trial::new(label, &[method], if method == Method::EachGesture { 22 } else { 10 }, Rng(seed))), cx);
+        self.set_mode(Mode::Trial(Trial::new(label, &[method], if method == Method::EachGesture { 30 } else { 10 }, Rng(seed))), cx);
     }
     fn keep_results(&mut self, rows: Vec<Row>, cx: &mut Context<Self>) {
         let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -240,12 +269,13 @@ impl Engine {
         change(&mut config);
         self.save_error = config.save(&config_path()).err().map(|e| format!("Settings weren't saved: {e}"));
         self.ctl.set_config(config);
+        self.choose_gestures();
         cx.emit(Changed);
         cx.notify();
     }
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         match Config::load(&config_path()) {
-            Ok(c) => { self.ctl.set_config(c); self.config_error = None }
+            Ok(c) => { self.ctl.set_config(c); self.choose_gestures(); self.config_error = None }
             Err(e) => self.config_error = Some(e),
         }
         cx.emit(Changed);
@@ -263,12 +293,15 @@ impl Engine {
             Mode::TryOut(_) => None,
             Mode::Trial(t) => Some(t.view()),
             Mode::Idle(t) => Some(t.view()),
+            Mode::Create(r) => Some(r.view()),
         }
     }
 
     pub fn shutdown(&mut self) {
         self.tracker = None;
         // Wait for this one: otherwise Hex would keep recording after the app is gone.
-        if self.ctl.is_recording() { actions::perform_slow(Effect::HexCancel, &self.ctl.config.hex_path); }
+        for effect in self.ctl.release_all() {
+            if let Ok(Some(slow)) = actions::perform_now(effect) { actions::perform_slow(slow, &self.ctl.config.hex_path); }
+        }
     }
 }

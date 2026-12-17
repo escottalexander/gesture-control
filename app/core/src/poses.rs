@@ -1,7 +1,7 @@
 //! Turns 21 MediaPipe hand landmarks into a named pose.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Pose { None, Palm, Fist, Thumb, Pinch, One, Two, Three, Four }
+pub enum Pose { None, Palm, Fist, Thumb, ThumbDown, Pinch, One, Two, Three, Four, /** One finger touching the chin. */ Chin }
 
 impl Pose {
     pub fn label(self) -> &'static str {
@@ -10,6 +10,8 @@ impl Pose {
             Pose::Palm => "palm",
             Pose::Fist => "fist",
             Pose::Thumb => "thumbs up",
+            Pose::ThumbDown => "thumbs down",
+            Pose::Chin => "finger on chin",
             Pose::Pinch => "pinch",
             Pose::One => "one finger",
             Pose::Two => "two fingers",
@@ -80,6 +82,8 @@ fn classify(p: &[Point; 21], scale: f32, was_pinching: bool) -> Pose {
     }
     if curled.iter().all(|&c| c) {
         let knuckles = [5, 9, 13, 17].iter().map(|&i| p[i].1).fold(f32::MAX, f32::min);
+        let lowest = [5, 9, 13, 17].iter().map(|&i| p[i].1).fold(f32::MIN, f32::max);
+        if (p[THUMB_TIP].1 - lowest.max(wrist.1)) / scale > 0.3 && p[THUMB_TIP].1 > p[THUMB_IP].1 { return Pose::ThumbDown }
         let raised = (knuckles - p[THUMB_TIP].1) / scale > 0.35;
         return if raised && p[THUMB_TIP].1 < p[THUMB_IP].1 { Pose::Thumb } else { Pose::Fist };
     }
@@ -97,16 +101,137 @@ fn classify(p: &[Point; 21], scale: f32, was_pinching: bool) -> Pose {
     }
 }
 
-/// Follow the hand we were already following; otherwise take the biggest, which is the nearest.
-pub fn choose_hand(hands: &[[Point; 21]], aspect: f32, previous: Option<&Hand>) -> Option<Hand> {
-    let pinching = previous.is_some_and(|h| h.pose == Pose::Pinch);
-    let mut hands: Vec<Hand> = hands.iter().map(|l| Hand::new(l, aspect, pinching)).collect();
-    if let Some(prev) = previous {
-        let away = |h: &Hand| dist(h.center(), prev.center());
-        hands.sort_by(|a, b| away(a).total_cmp(&away(b)));
-        if hands.first().is_some_and(|h| away(h) < 1.5 * prev.scale) {
-            return Some(hands.swap_remove(0));
-        }
+/// The face, from MediaPipe's 478 points and 52 expression scores. Mirrored like the hands.
+#[derive(Clone, Debug)]
+pub struct Face {
+    pub pts: Vec<Point>,
+    /// How strongly each expression shows, 0 to 1. The first is "neutral".
+    pub expressions: Vec<f32>,
+    pub aspect: f32,
+    /// Forehead to chin.
+    pub height: f32,
+}
+
+const FOREHEAD: usize = 10;
+const CHIN: usize = 152;
+const NOSE: usize = 1;
+const CHEEKS: (usize, usize) = (234, 454);
+const EYES: (usize, usize) = (33, 263);
+/// Points around the edge of the face, the eyes and the mouth, for drawing.
+pub const FACE_LINES: [&[usize]; 4] = [
+    &[10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150,
+      136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109, 10],
+    &[33, 160, 158, 133, 153, 144, 33], &[362, 385, 387, 263, 373, 380, 362],
+    &[61, 39, 0, 269, 291, 405, 17, 181, 61],
+];
+
+impl Face {
+    pub fn new(landmarks: &[Point], expressions: Vec<f32>, aspect: f32) -> Option<Face> {
+        if landmarks.len() < 468 { return None }
+        let pts: Vec<Point> = landmarks.iter().map(|(x, y)| ((1.0 - x) * aspect, *y)).collect();
+        let height = dist(pts[FOREHEAD], pts[CHIN]);
+        (height > 0.01).then_some(Face { pts, expressions, aspect, height })
     }
-    hands.into_iter().max_by(|a, b| a.scale.total_cmp(&b.scale))
+    pub fn nose(&self) -> Point { self.pts[NOSE] }
+    pub fn chin(&self) -> Point { self.pts[CHIN] }
+    /// How far the head is turned: 0 is straight at the camera, around 1 is sideways.
+    pub fn turn(&self) -> f32 {
+        let (a, b) = (self.pts[CHEEKS.0], self.pts[CHEEKS.1]);
+        (self.pts[NOSE].0 - (a.0 + b.0) / 2.0) / (dist(a, b) / 2.0).max(1e-4)
+    }
+    pub fn nod(&self) -> f32 {
+        let eyes = (self.pts[EYES.0].1 + self.pts[EYES.1].1) / 2.0;
+        (self.pts[NOSE].1 - eyes) / self.height
+    }
+    pub fn tilt(&self) -> f32 {
+        let (mut a, mut b) = (self.pts[EYES.0], self.pts[EYES.1]);
+        if a.0 > b.0 { std::mem::swap(&mut a, &mut b) }
+        (b.1 - a.1).atan2(b.0 - a.0)
+    }
+}
+
+/// Everything seen in one camera frame.
+#[derive(Clone, Debug, Default)]
+pub struct Scene {
+    /// The hand being followed.
+    pub hand: Option<Hand>,
+    pub other: Option<Hand>,
+    pub face: Option<Face>,
+    hand_gone: u8,
+    face_gone: u8,
+}
+
+/// Frames a lost hand keeps its place, so the other one doesn't take over during a blur.
+const HAND_PATIENCE: u8 = 6;
+/// A hand in front of the face can hide it for a moment.
+const FACE_PATIENCE: u8 = 15;
+
+impl Scene {
+    pub fn next(&self, hands: &[[Point; 21]], face: Option<Face>, aspect: f32) -> Scene {
+        let mut found: Vec<Hand> = vec![];
+        for l in hands {
+            let mut h = Hand::new(l, aspect, false);
+            let before = [&self.hand, &self.other].into_iter().flatten().min_by(|a, b|
+                dist(a.center(), h.center()).total_cmp(&dist(b.center(), h.center())));
+            if before.is_some_and(|b| b.pose == Pose::Pinch && dist(b.center(), h.center()) < 1.5 * h.scale) {
+                h = Hand::new(l, aspect, true);
+            }
+            // MediaPipe sometimes reports one hand twice.
+            if !found.iter().any(|f| dist(f.center(), h.center()) < 0.5 * f.scale) { found.push(h) }
+        }
+        let mut s = Scene::default();
+        match face {
+            Some(f) => s.face = Some(f),
+            None if self.face_gone < FACE_PATIENCE => (s.face, s.face_gone) = (self.face.clone(), self.face_gone + 1),
+            None => {}
+        }
+        if let Some(f) = &s.face {
+            for h in &mut found {
+                let was = [&self.hand, &self.other].into_iter().flatten()
+                    .any(|b| b.pose == Pose::Chin && dist(b.center(), h.center()) < 1.5 * h.scale);
+                if points_at_chin(h, f, was) { h.pose = Pose::Chin }
+            }
+        }
+
+        // Follow the hand we were already following; otherwise take the biggest, which is the nearest.
+        let near = |found: &[Hand], prev: &Hand| found.iter().enumerate()
+            .map(|(i, h)| (i, dist(h.center(), prev.center()))).filter(|(_, d)| *d < 1.5 * prev.scale)
+            .min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i);
+        let biggest = |found: &[Hand]| (0..found.len()).max_by(|&a, &b| found[a].scale.total_cmp(&found[b].scale));
+        let main = match &self.hand {
+            Some(prev) => near(&found, prev).or_else(|| match &self.other {
+                // Only the other hand is left: wait a little before switching to it.
+                Some(o) if near(&found, o).is_some() && found.len() == 1 => None,
+                _ => biggest(&found),
+            }),
+            None if self.hand_gone > 0 && self.hand_gone < HAND_PATIENCE && found.len() == 1
+                && self.other.as_ref().is_some_and(|o| near(&found, o).is_some()) => None,
+            None => biggest(&found),
+        };
+        match main {
+            Some(i) => {
+                s.hand = Some(found.swap_remove(i));
+                s.other = found.into_iter().max_by(|a, b| a.scale.total_cmp(&b.scale));
+            }
+            None => {
+                s.other = found.pop();
+                if s.other.is_some() { s.hand_gone = self.hand_gone + 1 }
+            }
+        }
+        if s.other.as_ref().is_some_and(|o| o.pose == Pose::Chin)
+            && s.hand.as_ref().is_none_or(|h| !matches!(h.pose, Pose::Chin | Pose::Pinch)) {
+            std::mem::swap(&mut s.hand, &mut s.other);
+        }
+        s
+    }
+    pub fn of_hand(hand: Option<Hand>) -> Scene { Scene { hand, ..Scene::default() } }
+}
+
+/// The finger is often foreshortened here, so this is looser than the one-finger pose.
+fn points_at_chin(h: &Hand, f: &Face, was: bool) -> bool {
+    if !matches!(h.pose, Pose::One | Pose::None | Pose::Chin) { return false }
+    let reach = |i: usize| dist(h.pts[i], h.pts[WRIST]);
+    let longest = [12, 16, 20].into_iter().map(reach).fold(0.0, f32::max);
+    reach(INDEX_TIP) > 1.12 * longest && reach(INDEX_TIP) > reach(INDEX_MCP)
+        && dist(h.pts[INDEX_TIP], f.chin()) < (if was { 0.4 } else { 0.25 }) * f.height
 }

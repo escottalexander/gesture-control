@@ -36,8 +36,11 @@ fn event_name(e: Event) -> String {
     match e {
         Event::Do(g) => g.name().into(),
         Event::Scroll(v) => if v > 0.0 { "scroll up".into() } else { "scroll down".into() },
-        Event::Pinch => "pinch".into(), Event::Fist => "fist".into(),
-        Event::Wake => "palm".into(), Event::Sleep => "sleep".into(),
+        Event::Click(_) => "quick pinch".into(), Event::Fist => "fist".into(),
+        Event::Wake => "palm".into(), Event::Sleep => "palm then fist".into(),
+        Event::Grab | Event::Move(..) | Event::Release => "cursor".into(),
+        Event::DragStart | Event::DragEnd => "drag".into(), Event::Zoom(_) => "zoom".into(),
+        Event::End(g) => format!("end of {}", g.name()),
     }
 }
 
@@ -47,7 +50,7 @@ fn build(method: Method, n: usize, rng: &mut Rng) -> Vec<Try> {
         let mut start = 1;
         return (0..n).map(|_| {
             let target = [1, 2, 3, 4].into_iter().filter(|t| *t != start).nth(rng.below(3)).unwrap();
-            let t = Try { method, prompt: format!("Pick {target} with {how}, then pinch"), want: Want::Pick { start, target } };
+            let t = Try { method, prompt: format!("Pick {target} with {how}, then touch your chin"), want: Want::Pick { start, target } };
             start = target;
             t
         }).collect();
@@ -57,8 +60,10 @@ fn build(method: Method, n: usize, rng: &mut Rng) -> Vec<Try> {
                ("Swipe up, then hold still", go(Gesture::SwipeUp)), ("Swipe down, then hold still", go(Gesture::SwipeDown)),
                ("Two fingers: scroll up", Want::ScrollUp), ("Two fingers: scroll down", Want::ScrollDown),
                ("Hold up one finger", go(Gesture::One)), ("Hold up three fingers", go(Gesture::Three)),
-               ("Thumbs up and hold", go(Gesture::ThumbsUp)), ("Pinch", Want::Event(Event::Pinch)),
-               ("Fist and hold", Want::Event(Event::Fist))];
+               ("Thumbs up and hold", go(Gesture::ThumbsUp)), ("Thumbs down and hold", go(Gesture::ThumbsDown)),
+               ("Finger on your chin", go(Gesture::Chin)), ("Quick pinch", Want::Event(Event::Click(1))),
+               ("Pinch and move", Want::Event(Event::Grab)), ("Both palms", go(Gesture::BothPalms)),
+               ("Open palm, then curl into a fist", Want::Event(Event::Sleep))];
     let mut out = vec![];
     while out.len() < n {
         // Shuffle whole rounds, so every gesture comes up about equally often.
@@ -115,13 +120,13 @@ impl Trial {
         }
     }
     pub fn on_event(&mut self, e: Event, now: f64) -> Option<Sound> {
-        if self.started.is_none() || matches!(e, Event::Wake | Event::Sleep) { return None }
+        if self.started.is_none() || matches!(e, Event::Wake | Event::End(_) | Event::Move(..) | Event::Release | Event::DragStart | Event::DragEnd) { return None }
         let t = self.tries[self.index].clone();
         let hit = match t.want {
             Want::Pick { target, .. } => {
                 let count = [Gesture::One, Gesture::Two, Gesture::Three, Gesture::Four];
                 match e {
-                    Event::Pinch => return Some(self.finish(format!("session {}", self.picked), self.picked == target, now)),
+                    Event::Do(Gesture::Chin) => return Some(self.finish(format!("session {}", self.picked), self.picked == target, now)),
                     Event::Do(Gesture::SwipeRight) if t.method == Method::Swipes => self.picked = self.picked % 4 + 1,
                     Event::Do(Gesture::SwipeLeft) if t.method == Method::Swipes => self.picked = (self.picked + 2) % 4 + 1,
                     Event::Do(g) if t.method == Method::Fingers =>
@@ -130,6 +135,7 @@ impl Trial {
                 }
                 return None;
             }
+            Want::Event(Event::Click(_)) => matches!(e, Event::Click(_)),
             Want::Event(w) => w == e,
             Want::ScrollUp => matches!(e, Event::Scroll(v) if v > 0.0),
             Want::ScrollDown => matches!(e, Event::Scroll(v) if v < 0.0),
@@ -157,32 +163,36 @@ impl Trial {
     }
 }
 
-/// Do anything except gesture. Every wake-up is a false trigger.
-pub struct IdleTest { label: String, seconds: f64, start: Option<f64>, left: f64, wakes: usize, actions: usize, pub done: bool }
+/// Do anything except gesture. Everything it recognizes is a mistake.
+pub struct IdleTest { label: String, seconds: f64, start: Option<f64>, left: f64, seen: BTreeMap<String, usize>, pub done: bool }
 
 impl IdleTest {
     pub fn new(label: &str, seconds: f64) -> Self {
-        IdleTest { label: label.into(), seconds, start: None, left: seconds, wakes: 0, actions: 0, done: false }
+        IdleTest { label: label.into(), seconds, start: None, left: seconds, seen: BTreeMap::new(), done: false }
     }
+    fn total(&self) -> usize { self.seen.values().sum() }
     /// Returns the result once, when time is up.
     pub fn tick(&mut self, now: f64) -> Option<Row> {
         if self.done { return None }
         self.left = (self.seconds - (now - *self.start.get_or_insert(now))).max(0.0);
         if self.left > 0.0 { return None }
         self.done = true;
-        Some(Row { label: self.label.clone(), method: "False wake-ups".into(),
-                   prompt: format!("{:.0} min", self.seconds / 60.0),
-                   got: format!("{} false wake-ups, {} actions", self.wakes, self.actions),
-                   hit: self.wakes == 0, seconds: self.seconds })
+        let what = self.seen.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", ");
+        let got = if what.is_empty() { "None".into() } else { format!("{} ({what})", self.total()) };
+        Some(Row { label: self.label.clone(), method: ACCIDENTS.into(), prompt: format!("{:.0} min", self.seconds / 60.0), got,
+                   hit: self.seen.is_empty(), seconds: self.seconds })
     }
     pub fn on_event(&mut self, e: Event) {
-        match e { Event::Wake => self.wakes += 1, Event::Sleep | Event::Scroll(_) => {}, _ => self.actions += 1 }
+        if !matches!(e, Event::Wake | Event::End(_) | Event::Move(..) | Event::Release | Event::DragEnd | Event::Scroll(_)) {
+            *self.seen.entry(event_name(e)).or_default() += 1;
+        }
     }
     pub fn view(&self) -> View {
         View { state: State::Asleep, title: if self.done { "Finished" } else { "Just walk normally" }.into(), lines: vec![],
-               transcript: None, message: format!("{:.0}s left, {} false wake-ups", self.left, self.wakes) }
+               transcript: None, message: format!("{:.0}s left, {} accidental so far", self.left, self.total()) }
     }
 }
+const ACCIDENTS: &str = "Accidental gestures";
 
 // ---- results file: tab-separated, one try per line ----
 pub fn save(rows: &[Row], time: &str, path: &Path) -> std::io::Result<()> {
@@ -211,7 +221,7 @@ pub fn summarize(rows: &[Row]) -> Vec<Summary> {
     let mut groups: BTreeMap<(&str, &str), Vec<&Row>> = BTreeMap::new();
     for r in rows { groups.entry((&r.method, &r.label)).or_default().push(r) }
     groups.into_iter().map(|((method, label), rows)| {
-        if method == "False wake-ups" {
+        if method == ACCIDENTS || method == "False wake-ups" {
             let last = rows.last().unwrap();
             return Summary { method: method.into(), label: label.into(), result: last.got.clone(), time: last.prompt.clone(), misses: vec![] };
         }

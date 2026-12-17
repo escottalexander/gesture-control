@@ -1,8 +1,9 @@
 //! The settings window: what each gesture does in each app, tuning, and accuracy tests.
 use crate::engine::{CameraState, Changed, Engine, Mode, config_path};
-use crate::hud::{hand_drawing, state_color};
+use crate::hud::{drawing, seeing, state_color};
 use gesture_core::config::{Action, AppProfile, Config, GHOSTEX, Gesture, Gestures, Motion, Timing, preset};
 use gesture_core::controller::{State, capital, describe};
+use gesture_core::custom::{Kind, Parts};
 use gesture_core::keys;
 use gesture_core::recognizer::Event;
 use gesture_core::trial::{IdleTest, Method, summarize};
@@ -18,7 +19,7 @@ use gpui_component::{ActiveTheme, Disableable, Root, Sizable, Theme};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq)]
-enum Tab { Gestures, Tuning, Tests }
+enum Tab { Gestures, Create, Tuning, Tests }
 
 /// Whose gestures are being edited: every app, or one app by bundle ID.
 #[derive(Clone, PartialEq)]
@@ -59,6 +60,10 @@ pub struct Editor {
     editing: Editing,
     tuners: Vec<Tuner>,
     label: Entity<InputState>,
+    /// The gesture about to be made.
+    name: Entity<InputState>,
+    parts: Parts,
+    kind: Kind,
     _subs: Vec<Subscription>,
 }
 
@@ -66,16 +71,17 @@ struct Window1(AnyWindowHandle);
 impl Global for Window1 {}
 
 type Change = (&'static str, &'static str, &'static str, f32, f32, f32, fn(&Config) -> f32, fn(&mut Config, f32));
-const TUNERS: [Change; 9] = [
+const TUNERS: [Change; 10] = [
     ("Hold palm to wake", "Longer means fewer accidental wake-ups.", "s", 0.2, 1.5, 0.05,
      |c| c.timing.wake_hold as f32, |c, v| c.timing.wake_hold = v as f64),
-    ("Stay awake", "Time without a gesture before it goes back to sleep.", "s", 2.0, 30.0, 1.0,
-     |c| c.timing.awake_for as f32, |c, v| c.timing.awake_for = v as f64),
-    ("Hold fingers", "How long to hold up one to four fingers.", "s", 0.15, 1.5, 0.05,
+    ("Keep recording", "How long your finger can leave your chin before dictation stops.", "s", 0.2, 1.5, 0.05,
+     |c| c.timing.chin_release as f32, |c, v| c.timing.chin_release = v as f64),
+    ("Cursor speed", "", "", 100.0, 1200.0, 20.0, |c| c.motion.cursor_speed, |c, v| c.motion.cursor_speed = v),
+    ("Hold fingers", "How long to hold up fingers, both palms or one of your own gestures.", "s", 0.15, 1.5, 0.05,
      |c| c.timing.count_hold as f32, |c, v| c.timing.count_hold = v as f64),
     ("Hold thumbs up", "This sends things, so keep it fairly long.", "s", 0.3, 2.0, 0.05,
      |c| c.timing.thumb_hold as f32, |c, v| c.timing.thumb_hold = v as f64),
-    ("Hold fist", "Cancels a recording.", "s", 0.15, 1.5, 0.05,
+    ("Hold fist", "Discards what you dictated. After an open palm, turns gestures off.", "s", 0.15, 1.5, 0.05,
      |c| c.timing.fist_hold as f32, |c, v| c.timing.fist_hold = v as f64),
     ("Swipe distance", "Raise this if walking sets off swipes.", " palms", 0.5, 2.5, 0.05,
      |c| c.motion.swipe_distance, |c, v| c.motion.swipe_distance = v),
@@ -138,6 +144,14 @@ impl Editor {
             });
         }));
         let label = cx.new(|cx| InputState::new(window, cx).default_value("standing"));
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name, such as Raised eyebrows"));
+        subs.push(cx.subscribe(&name, |_, _, e: &InputEvent, cx| if matches!(e, InputEvent::Change) { cx.notify() }));
+        // Notices when Accessibility access is given, which happens outside this app.
+        let mut allowed = actions::can_press_keys();
+        cx.spawn(async move |this, cx| while this.update(cx, |_, cx| {
+            let now = actions::can_press_keys();
+            if now != allowed { allowed = now; cx.notify() }
+        }).is_ok() { cx.background_executor().timer(Duration::from_secs(1)).await }).detach();
         let live = cx.new(|cx| { cx.observe(&engine, |_, _, cx| cx.notify()).detach(); Live { engine: engine.clone() } });
         let scope = match actions::front_app() {
             Some(a) if config.app(&a.bundle_id).is_some() => Scope::App(a.bundle_id),
@@ -145,11 +159,12 @@ impl Editor {
         };
         let (tab, scope) = match std::env::var("GESTURE_CONTROL_PAGE").as_deref() {
             Ok("tuning") => (Tab::Tuning, scope),
+            Ok("create") => (Tab::Create, scope),
             Ok("tests") => (Tab::Tests, scope),
             Ok(id) => (Tab::Gestures, Scope::App(id.into())),
             Err(_) => (Tab::Gestures, scope),
         };
-        Editor { engine, live, tab, scope, editing: Editing::None, tuners, label, _subs: subs }
+        Editor { engine, live, tab, scope, editing: Editing::None, tuners, label, name, parts: Parts::OneHand, kind: Kind::Hold, _subs: subs }
     }
 
     // ---- changes ----
@@ -245,6 +260,7 @@ impl Editor {
                 menu
             }))
             .child(div().flex_1())
+            .child(self.tab_button("Your gestures", Tab::Create, cx))
             .child(self.tab_button("Tuning", Tab::Tuning, cx))
             .child(self.tab_button("Accuracy tests", Tab::Tests, cx))
             .child(side_item("file", "Show settings file", false, cx).on_click(|_, _, _| {
@@ -274,9 +290,9 @@ impl Editor {
                 .children(app.map(|a| Button::new("remove").small().outline().label("Remove app")
                     .on_click(cx.listener(move |me, _, _, cx| me.remove_app(&a.bundle_id, cx))))))
             .child(div().flex().flex_col().border_1().border_color(border).rounded_lg()
-                .children(Gesture::ALL.into_iter().enumerate().map(|(i, g)| self.row(i, g, cx))))
+                .children(self.engine.read(cx).ctl.config.all_gestures().into_iter().enumerate().map(|(i, g)| self.row(i, g, cx))))
             .child(div().text_sm().text_color(muted).child(
-                "These work everywhere and can't be changed: open palm wakes, pinch starts and stops recording, fist cancels."))
+                "These work everywhere: hold an open palm to turn gestures on, and curl it into a fist to turn them off. Pinch and move for the cursor, pinch quickly to click. Pinch with both hands and move them together to drag, or apart to zoom. A fist discards what you dictated."))
             .into_any_element()
     }
 
@@ -292,9 +308,11 @@ impl Editor {
             _ => "Not set".into(),
         };
         let scrolls = own.as_ref().or(inherited.as_ref()) == Some(&Action::Scroll);
+        let can_hold = engine.ctl.config.can_hold(g);
+        let keys = match &own { Some(Action::Keys(k) | Action::HoldKeys(k) | Action::RepeatKeys(k)) if can_hold => Some(k.clone()), _ => None };
         let seen = engine.last.is_some_and(|(e, at)| at.elapsed() < Duration::from_millis(1200) && match e {
             Event::Do(x) => x == g,
-            Event::Scroll(_) => scrolls && engine.hand.as_ref().is_some_and(|h| h.pose.label() == g.name()),
+            Event::Scroll(_) => scrolls && engine.scene.hand.as_ref().is_some_and(|h| h.pose.label() == g.name()),
             _ => false,
         });
         let control = match &self.editing {
@@ -313,14 +331,82 @@ impl Editor {
                 Button::new(("action", i)).outline().label(text).dropdown_caret(true).min_w(px(260.0)).justify_between()
                     .when(own.is_none(), |b| b.text_color(muted))
                     .disabled(engine.config_error.is_some())
-                    .dropdown_menu(move |menu, window, cx| action_menu(menu, me.clone(), g, in_app, ghostex, window, cx))
+                    .dropdown_menu(move |menu, window, cx| action_menu(menu, me.clone(), g, in_app, ghostex, can_hold, keys.clone(), window, cx))
                     .into_any_element()
             }
         };
         div().flex().items_center().justify_between().gap_4().px_4().py_2().min_h(px(52.0))
             .when(i > 0, |d| d.border_t_1().border_color(border)).when(seen, |d| d.bg(flash))
-            .child(capital(g.name())).child(control)
+            .child(div().flex_1().min_w_0().child(capital(&engine.ctl.config.gesture_name(g)))).child(control)
             .into_any_element()
+    }
+
+    // ---- your own ----
+    fn create(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let (muted, border, warn) = (t.muted_foreground, t.border, t.warning);
+        let engine = self.engine.read(cx);
+        let ready = engine.camera == CameraState::On && engine.config_error.is_none();
+        let recording = match &engine.mode { Mode::Create(r) => Some(r.count()), _ => None };
+        let card = || div().flex().flex_col().gap_3().p_4().border_1().border_color(border).rounded_lg();
+        let name = self.name.read(cx).value().trim().to_string();
+        let top = if let Some((c, notes)) = &engine.draft {
+            card().child(div().font_weight(FontWeight::MEDIUM).child(format!("\"{}\" is recorded", c.name)))
+                .children(notes.iter().map(|n| div().text_sm().text_color(warn).child(n.clone())))
+                .child(div().flex().gap_2()
+                    .child(Button::new("keep").primary().label("Keep it").on_click(cx.listener(|me, _, window, cx| {
+                        me.engine.update(cx, |e, cx| e.keep_draft(cx));
+                        me.name.update(cx, |n, cx| n.set_value("", window, cx));
+                        me.tab = Tab::Gestures;
+                        me.pick_scope(Scope::Everywhere, cx);
+                    })))
+                    .child(Button::new("again").outline().label("Record again").disabled(!ready).on_click(cx.listener(|me, _, _, cx| me.start_recorder(cx))))
+                    .child(Button::new("drop").ghost().label("Discard").on_click(cx.listener(|me, _, _, cx| me.engine.update(cx, |e, cx| { e.draft = None; cx.emit(Changed) })))))
+        } else if let Some(n) = recording {
+            card().child(div().font_weight(FontWeight::MEDIUM).child("Follow the prompts in the floating panel"))
+                .child(div().text_sm().text_color(muted).child(format!("{n} of {} recorded", gesture_core::custom::TRIES)))
+                .child(div().flex().child(Button::new("stop-recorder").outline().label("Cancel")
+                    .on_click(cx.listener(|me, _, _, cx| me.engine.update(cx, |e, cx| e.set_mode(Mode::Normal, cx))))))
+        } else {
+            let kinds = [(Kind::Hold, "Hold still"), (Kind::Move, "Movement")];
+            card().child(Input::new(&self.name))
+                .child(div().flex().flex_wrap().items_center().gap_2().child(div().w(px(50.0)).text_sm().text_color(muted).child("Uses"))
+                    .children(Parts::ALL.into_iter().enumerate().map(|(i, p)| Button::new(("parts", i)).small().label(p.name())
+                        .map(|b| if p == self.parts { b.primary() } else { b.outline() })
+                        .on_click(cx.listener(move |me, _, _, cx| { me.parts = p; cx.notify() })))))
+                .child(div().flex().flex_wrap().items_center().gap_2().child(div().w(px(50.0)).text_sm().text_color(muted).child("Type"))
+                    .children(kinds.into_iter().enumerate().map(|(i, (k, label))| Button::new(("kind", i)).small().label(label)
+                        .map(|b| if k == self.kind { b.primary() } else { b.outline() })
+                        .on_click(cx.listener(move |me, _, _, cx| { me.kind = k; cx.notify() })))))
+                .child(div().text_sm().text_color(muted).child(match (self.parts, self.kind) {
+                    (Parts::Face, Kind::Hold) => "An expression you hold briefly. Big ones work best, such as raised eyebrows or an open mouth.",
+                    (Parts::Face, Kind::Move) => "A head movement, such as a nod or a shake.",
+                    (_, Kind::Hold) => "A shape you hold for about half a second.",
+                    (_, Kind::Move) => "A movement that takes up to two seconds, such as drawing a circle.",
+                }))
+                .child(div().flex().items_center().gap_3()
+                    .child(Button::new("record").primary().label("Record it 5 times").disabled(!ready || name.is_empty())
+                        .on_click(cx.listener(|me, _, _, cx| me.start_recorder(cx))))
+                    .when(!ready, |d| d.child(div().text_sm().text_color(muted).child("Turn on the camera first."))))
+        };
+        let mine = engine.ctl.config.custom.clone();
+        div().flex().flex_col().gap_4()
+            .child(div().flex().flex_col().gap_1()
+                .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Your gestures"))
+                .child(div().text_sm().text_color(muted).child("Show the camera a gesture, then choose what it does under All apps or an app.")))
+            .child(top)
+            .when(!mine.is_empty(), |d| d.child(div().flex().flex_col().border_1().border_color(border).rounded_lg()
+                .children(mine.into_iter().enumerate().map(|(i, c)| div().flex().items_center().gap_3().px_4().py_2().when(i > 0, |d| d.border_t_1().border_color(border))
+                    .child(div().flex_1().min_w_0().flex().flex_col().child(c.name.clone())
+                        .child(div().text_sm().text_color(muted).child(format!("{}, {}", c.parts.name(), if c.kind == Kind::Hold { "held still" } else { "movement" }))))
+                    .child(Button::new(("delete", i)).small().outline().label("Delete")
+                        .on_click(cx.listener(move |me, _, _, cx| me.engine.update(cx, |e, cx| e.edit(cx, |config| config.remove_custom(c.id))))))))))
+            .into_any_element()
+    }
+    fn start_recorder(&mut self, cx: &mut Context<Self>) {
+        let name = self.name.read(cx).value().trim().to_string();
+        let (parts, kind) = (self.parts, self.kind);
+        if !name.is_empty() { self.engine.update(cx, |e, cx| e.start_recorder(&name, parts, kind, cx)) }
     }
 
     // ---- tuning ----
@@ -340,6 +426,11 @@ impl Editor {
                         let c = me.engine.read(cx).ctl.config.clone();
                         for t in &me.tuners { let v = (t.get)(&c); t.state.update(cx, |s, cx| s.set_value(v, window, cx)) }
                     }))))
+            .child(div().flex().flex_col().border_1().border_color(border).rounded_lg()
+                .child(switch_row("Pause when I look away", "Ignores gestures while your head is turned.", border, muted, false)
+                    .child(Switch::new("away").checked(config.pause_when_away).on_click(cx.listener(|me, on: &bool, _, cx| { let on = *on; me.engine.update(cx, |e, cx| e.edit(cx, |c| c.pause_when_away = on)) }))))
+                .child(switch_row("Snap the cursor", "Jumps to the nearest button or text box when you let go.", border, muted, true)
+                    .child(Switch::new("snap").checked(config.snap).on_click(cx.listener(|me, on: &bool, _, cx| { let on = *on; me.engine.update(cx, |e, cx| e.edit(cx, |c| c.snap = on)) })))))
             .child(div().flex().flex_col().border_1().border_color(border).rounded_lg()
                 .children(self.tuners.iter().enumerate().map(|(i, t)| {
                     let v = t.state.read(cx).value().end();
@@ -382,7 +473,7 @@ impl Editor {
                 .child(start("t1", "Pick by fingers", Some(Method::Fingers), cx))
                 .child(start("t2", "Pick by swiping", Some(Method::Swipes), cx))
                 .child(start("t3", "Each gesture", Some(Method::EachGesture), cx))
-                .child(start("t4", "False wake-ups (2 min)", None, cx))
+                .child(start("t4", "Accidental gestures (2 min)", None, cx))
                 .when(running, |d| d.child(Button::new("stop").danger().label("Stop")
                     .on_click(cx.listener(|me, _, _, cx| me.engine.update(cx, |e, cx| e.set_mode(Mode::Normal, cx)))))))
             .when(!ready, |d| d.child(div().text_sm().text_color(muted).child("Turn on the camera to run a test.")))
@@ -414,6 +505,9 @@ impl Editor {
             .child(div().flex_1().min_w_0().flex().flex_col().child(title).child(div().text_sm().text_color(muted).child(help))).child(switch);
         div().id("status").flex().flex_col().flex_none().w(px(270.0)).h_full().p_4().gap_4().border_l_1().border_color(border).overflow_y_scroll()
             .child(self.live.clone())
+            .when(!actions::can_press_keys(), |d| d.child(div().flex().flex_col().gap_2().p_3().rounded_lg().border_1().border_color(border)
+                .child(div().text_sm().child("The cursor, scrolling and shortcuts need Accessibility access. Allow opens the list: turn on Gesture Control there."))
+                .child(Button::new("allow-keys").small().primary().label("Allow").on_click(|_, _, _| actions::ask_for_keys()))))
             .child(setting("Camera", "Pictures stay on this Mac and are never saved.", Switch::new("camera").checked(on)
                 .on_click(cx.listener(|me, on: &bool, _, cx| { let on = *on; me.engine.update(cx, |e, cx| if on { e.start_camera(cx) } else { e.stop_camera(cx) }) }))))
             .when(denied, |d| d.child(Button::new("allow-camera").small().outline().label("Open camera settings")
@@ -435,13 +529,15 @@ impl Editor {
                 }))
             .child(setting("Try it", "Highlights the matching row and does nothing else.", Switch::new("try").checked(trying)
                 .on_click(cx.listener(|me, on: &bool, _, cx| { me.tab = Tab::Gestures; me.try_out(*on, cx) }))))
-            .child(setting("Practice mode", "Shows what it would send, type or run. Turn off to do it for real.", Switch::new("practice")
+            .child(setting("Practice mode", "Shows what it would send, type or run. The cursor, clicks and other shortcuts still work.", Switch::new("practice")
                 .checked(practice).disabled(locked)
                 .on_click(cx.listener(|me, on: &bool, _, cx| { let on = *on; me.engine.update(cx, |e, cx| e.edit(cx, |c| c.practice = on)) }))))
-            .when(!actions::can_press_keys(), |d| d.child(div().flex().flex_col().gap_2().p_3().rounded_lg().border_1().border_color(border)
-                .child(div().text_sm().child("Shortcuts and scrolling need Accessibility access."))
-                .child(Button::new("allow-keys").small().primary().label("Allow").on_click(|_, _, _| actions::ask_for_keys()))))
     }
+}
+
+fn switch_row(title: &'static str, help: &'static str, border: Hsla, muted: Hsla, line: bool) -> Div {
+    div().flex().items_center().gap_4().px_4().py_2p5().when(line, |d| d.border_t_1().border_color(border))
+        .child(div().flex_1().min_w_0().flex().flex_col().child(title).child(div().text_sm().text_color(muted).child(help)))
 }
 
 fn side_item(id: impl Into<ElementId>, name: impl Into<SharedString>, on: bool, cx: &App) -> Stateful<Div> {
@@ -451,7 +547,8 @@ fn side_item(id: impl Into<ElementId>, name: impl Into<SharedString>, on: bool, 
 }
 
 /// Everything a gesture can be set to.
-fn action_menu(menu: PopupMenu, me: WeakEntity<Editor>, g: Gesture, in_app: bool, ghostex: bool,
+#[allow(clippy::too_many_arguments)]
+fn action_menu(menu: PopupMenu, me: WeakEntity<Editor>, g: Gesture, in_app: bool, ghostex: bool, can_hold: bool, keys: Option<String>,
                window: &mut Window, cx: &mut Context<PopupMenu>) -> PopupMenu {
     let set = { let me = me.clone(); move |name: &str, action: Option<Action>| {
         let me = me.clone();
@@ -466,6 +563,14 @@ fn action_menu(menu: PopupMenu, me: WeakEntity<Editor>, g: Gesture, in_app: bool
         let _ = shortcut.update(cx, |me, cx| { me.editing = Editing::Shortcut(g); cx.notify() });
         window.blur(cx);
     }));
+    if let Some(k) = keys {
+        let set = set.clone();
+        menu = menu.submenu("While held", window, cx, move |m, _, _| m
+            .item(set("Press once", Some(Action::Keys(k.clone())))).item(set("Press again and again", Some(Action::RepeatKeys(k.clone()))))
+            .item(set("Keep pressed", Some(Action::HoldKeys(k.clone())))));
+    }
+    if can_hold { menu = menu.item(set("Dictate while held", Some(Action::Record))) }
+    menu = menu.item(set("Start or finish dictating", Some(Action::ToggleRecord)));
     if g.can_scroll() { menu = menu.item(set("Scroll", Some(Action::Scroll))) }
     menu = menu.item(set("Send, or press Return", Some(Action::Confirm)));
     if ghostex {
@@ -480,14 +585,15 @@ fn action_menu(menu: PopupMenu, me: WeakEntity<Editor>, g: Gesture, in_app: bool
         actions::running_apps().into_iter().fold(m.max_h(px(420.0)).scrollable(true), |m, a| m.item(open(&a.name, Some(Action::OpenApp(a.bundle_id)))))
     });
     menu = menu.item(text("Open link...", Text::Link)).item(text("Type text...", Text::Typing))
-        .item(text("Run command...", Text::Command)).item(text("Several steps...", Text::Steps)).separator()
+        .item(text("Run command...", Text::Command)).item(text("Several steps...", Text::Steps))
+        .item(set("Show all gestures", Some(Action::Help))).separator()
         .item(set("Do nothing", Some(Action::Nothing)));
     if in_app { menu.item(set("Use the All apps setting", None)) } else { menu.item(set("Not set", None)) }
 }
 
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = match self.tab { Tab::Gestures => self.gesture_list(cx), Tab::Tuning => self.tuning(cx), Tab::Tests => self.tests(cx) };
+        let body = match self.tab { Tab::Gestures => self.gesture_list(cx), Tab::Create => self.create(cx), Tab::Tuning => self.tuning(cx), Tab::Tests => self.tests(cx) };
         let engine = self.engine.read(cx);
         let (bad, unsaved) = (engine.config_error.clone(), engine.save_error.clone());
         let t = cx.theme();
@@ -514,16 +620,19 @@ impl Render for Live {
             CameraState::Off => "Camera is off".to_string(),
             CameraState::Starting => "Starting the camera...".into(),
             CameraState::Problem(p) => p.clone(),
-            CameraState::On => e.hand.as_ref().map_or("No hand in view".into(), |h| format!("Seeing: {}", h.pose.label())),
+            CameraState::On => capital(&format!("seeing: {}", seeing(&e.scene))),
         };
         let last = e.last.filter(|(_, at)| Instant::now() - *at < Duration::from_secs(2)).map(|(ev, _)| match ev {
-            Event::Do(g) => capital(g.name()), Event::Wake => "Woke up".into(), Event::Sleep => "Went to sleep".into(),
-            Event::Pinch => "Pinch".into(), Event::Fist => "Fist".into(), Event::Scroll(_) => "Scrolling".into(),
+            Event::Do(g) | Event::End(g) => capital(&e.ctl.config.gesture_name(g)),
+            Event::Wake => "On".into(), Event::Sleep => "Off".into(), Event::Fist => "Fist".into(), Event::Scroll(_) => "Scrolling".into(),
+            Event::Click(1) => "Click".into(), Event::Click(_) => "Double click".into(),
+            Event::Grab | Event::Move(..) | Event::Release => "Cursor".into(),
+            Event::DragStart | Event::DragEnd => "Drag".into(), Event::Zoom(_) => "Zoom".into(),
         });
         let color = state_color(if e.ctl.is_recording() { State::Recording } else if e.ctl.rec.awake { State::Awake } else { State::Asleep });
         div().flex().flex_col().gap_2()
             .child(div().relative().w_full().h(px(178.0)).rounded_lg().overflow_hidden().bg(rgb(0x16161c))
-                .child(hand_drawing(e.hand.clone(), color))
+                .child(drawing(&e.scene, color))
                 .children(last.map(|t| div().absolute().bottom_2().left_2().px_2().py_0p5().rounded_md().bg(color.opacity(0.3))
                     .text_color(white()).text_sm().child(t))))
             .child(div().text_sm().child(seeing))

@@ -1,6 +1,6 @@
-//! MediaPipe's hand landmarker through its C interface, loaded at runtime.
+//! MediaPipe's hand and face landmarkers through its C interface, loaded at runtime.
 //! Struct layouts follow mediapipe 1.4.0; the library ships inside the app so the two always match.
-use gesture_core::poses::Point;
+use gesture_core::poses::{Face, Point};
 use libloading::Library;
 use std::ffi::{CStr, CString, c_char, c_float, c_int, c_void};
 use std::{path::Path, ptr};
@@ -28,11 +28,29 @@ struct HandResult {
     world: *const c_void, world_count: u32,
 }
 
+#[repr(C)]
+struct FaceOptions {
+    base: BaseOptions, running_mode: c_int, num_faces: c_int, min_detection: c_float, min_presence: c_float,
+    min_tracking: c_float, expressions: bool, matrixes: bool, callback: Option<unsafe extern "C" fn()>, callback_data: *mut c_void,
+}
+#[repr(C)]
+struct Category { index: c_int, score: f32, name: *const c_char, display_name: *const c_char }
+#[repr(C)]
+struct Categories { items: *const Category, count: u32 }
+#[repr(C)]
+struct FaceResult {
+    faces: *const Landmarks, faces_count: u32, expressions: *const Categories, expressions_count: u32,
+    matrixes: *const c_void, matrixes_count: u32,
+}
+
 type Handle = *mut c_void;
 type Err = *mut c_char;
 type Create = unsafe extern "C" fn(*const Options, *mut Handle, *mut Err) -> c_int;
 type Detect = unsafe extern "C" fn(Handle, Handle, *const c_void, i64, *mut HandResult, *mut Err) -> c_int;
 type CloseResult = unsafe extern "C" fn(*mut HandResult);
+type FaceCreate = unsafe extern "C" fn(*const FaceOptions, *mut Handle, *mut Err) -> c_int;
+type FaceDetect = unsafe extern "C" fn(Handle, Handle, *const c_void, i64, *mut FaceResult, *mut Err) -> c_int;
+type FaceCloseResult = unsafe extern "C" fn(*mut FaceResult);
 type Close = unsafe extern "C" fn(Handle, *mut Err) -> c_int;
 type ImageFromBytes = unsafe extern "C" fn(c_int, c_int, c_int, *const u8, c_int, *mut Handle, *mut Err) -> c_int;
 type ImageFromFile = unsafe extern "C" fn(*const c_char, *mut Handle, *mut Err) -> c_int;
@@ -58,6 +76,16 @@ fn check(status: c_int, err: Err, free: ErrorFree) -> Result<(), String> {
     if status == 0 { Ok(()) } else { Err(format!("MediaPipe error {status}: {text}")) }
 }
 
+fn base_options(model: &CStr) -> BaseOptions {
+    // SAFETY: every field is a number, a bool or a pointer that may be null.
+    let mut base: BaseOptions = unsafe { std::mem::zeroed() };
+    base.model_path = model.as_ptr();
+    base.file_descriptor = -1;
+    base.delegate = 1; // CPU
+    base.host_system = 2; // Mac
+    base
+}
+
 impl Landmarker {
     pub fn new(library: &Path, model: &Path) -> Result<Landmarker, String> {
         let show = |e: libloading::Error| format!("Couldn't load MediaPipe: {e}");
@@ -75,10 +103,7 @@ impl Landmarker {
                 image_free: sym!(b"MpImageFree", ImageFree), error_free, last_ms: -1, _lib: lib,
             };
             let mut options: Options = std::mem::zeroed();
-            options.base.model_path = path.as_ptr();
-            options.base.file_descriptor = -1;
-            options.base.delegate = 1; // CPU
-            options.base.host_system = 2; // Mac
+            options.base = base_options(&path);
             options.running_mode = 2; // video: uses tracking between frames
             options.num_hands = 2;
             (options.min_detection, options.min_presence, options.min_tracking) = (0.6, 0.6, 0.6);
@@ -124,6 +149,68 @@ impl Landmarker {
 }
 
 impl Drop for Landmarker {
+    fn drop(&mut self) {
+        if self.handle.is_null() { return }
+        let mut err = ptr::null_mut();
+        unsafe { let s = (self.close)(self.handle, &mut err); let _ = check(s, err, self.error_free); }
+    }
+}
+
+pub struct FaceLandmarker {
+    handle: Handle, detect: FaceDetect, close_result: FaceCloseResult, close: Close, error_free: ErrorFree, last_ms: i64, _lib: Library,
+}
+
+impl FaceLandmarker {
+    pub fn new(library: &Path, model: &Path) -> Result<FaceLandmarker, String> {
+        let show = |e: libloading::Error| format!("Couldn't load MediaPipe: {e}");
+        let path = CString::new(model.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+        unsafe {
+            let lib = Library::new(library).map_err(show)?;
+            macro_rules! sym { ($name:literal, $t:ty) => { *lib.get::<$t>($name).map_err(show)? } }
+            let create = sym!(b"MpFaceLandmarkerCreate", FaceCreate);
+            let error_free = sym!(b"MpErrorFree", ErrorFree);
+            let mut me = FaceLandmarker {
+                handle: ptr::null_mut(), detect: sym!(b"MpFaceLandmarkerDetectForVideo", FaceDetect),
+                close_result: sym!(b"MpFaceLandmarkerCloseResult", FaceCloseResult), close: sym!(b"MpFaceLandmarkerClose", Close),
+                error_free, last_ms: -1, _lib: lib,
+            };
+            let mut options: FaceOptions = std::mem::zeroed();
+            options.base = base_options(&path);
+            options.running_mode = 2;
+            options.num_faces = 1;
+            (options.min_detection, options.min_presence, options.min_tracking) = (0.5, 0.5, 0.5);
+            options.expressions = true;
+            let mut err = ptr::null_mut();
+            let status = create(&options, &mut me.handle, &mut err);
+            check(status, err, error_free)?;
+            Ok(me)
+        }
+    }
+
+    pub fn detect(&mut self, image: &Image, seconds: f64) -> Result<Option<Face>, String> {
+        self.last_ms = (self.last_ms + 1).max((seconds * 1000.0) as i64);
+        unsafe {
+            let mut result: FaceResult = std::mem::zeroed();
+            let mut err = ptr::null_mut();
+            let status = (self.detect)(self.handle, image.handle, ptr::null(), self.last_ms, &mut result, &mut err);
+            check(status, err, self.error_free)?;
+            let mut face = None;
+            if result.faces_count > 0 {
+                let l = &*result.faces;
+                let points: Vec<Point> = (0..l.count as usize).map(|k| { let p = &*l.items.add(k); (p.x, p.y) }).collect();
+                let scores = if result.expressions_count > 0 {
+                    let c = &*result.expressions;
+                    (0..c.count as usize).map(|k| (*c.items.add(k)).score).collect()
+                } else { vec![] };
+                face = Face::new(&points, scores, image.aspect);
+            }
+            (self.close_result)(&mut result);
+            Ok(face)
+        }
+    }
+}
+
+impl Drop for FaceLandmarker {
     fn drop(&mut self) {
         if self.handle.is_null() { return }
         let mut err = ptr::null_mut();

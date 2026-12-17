@@ -7,6 +7,8 @@ wheel=https://files.pythonhosted.org/packages/7f/28/e8553478aa3690c3c6fe23ea8e75
 wheel_sha=375da7a3b4e4d5ffbcdbef53b849bc51e029c0d8a306da961df43a2964710b31
 model=https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
 model_sha=fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1
+face=https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
+face_sha=64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff
 
 # get <url> <sha256> <file>: downloads once, and refuses anything that isn't the exact file expected.
 get() {
@@ -16,14 +18,17 @@ get() {
 mkdir -p vendor
 get $wheel $wheel_sha vendor/mediapipe-1.4.0.whl
 get $model $model_sha vendor/hand_landmarker.task
+get $face $face_sha vendor/face_landmarker.task
 
 cargo build --release -p gesture-control
 
 app="dist/Gesture Control.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+# New files rather than overwritten ones, so a copy that is running isn't disturbed.
+rm -f "$app/Contents/MacOS/gesture-control" "$app/Contents/Resources/libmediapipe.dylib"
 cp "${CARGO_TARGET_DIR:-target}/release/gesture-control" "$app/Contents/MacOS/"
 cp Info.plist "$app/Contents/"
-cp vendor/hand_landmarker.task "$app/Contents/Resources/"
+cp vendor/hand_landmarker.task vendor/face_landmarker.task "$app/Contents/Resources/"
 unzip -p vendor/mediapipe-1.4.0.whl mediapipe/tasks/c/libmediapipe.dylib > "$app/Contents/Resources/libmediapipe.dylib"
 
 # A real signing identity lets macOS remember Camera and Accessibility access between builds.

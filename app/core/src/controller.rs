@@ -1,6 +1,7 @@
 //! Decides what each gesture does. Returns effects for the app to carry out, and is told the
 //! outcome through `on_reply`, so it never touches the Mac itself.
 use crate::config::{Action, Config, GHOSTEX, Gesture};
+use crate::custom::Custom;
 use crate::keys;
 use crate::recognizer::{Event, Recognizer};
 
@@ -25,6 +26,17 @@ pub enum Effect {
     OpenApp(String),
     OpenUrl(String),
     Run(String),
+    KeysDown(String),
+    KeysUp(String),
+    /// Move the cursor this many points, dragging if the button is down.
+    MoveCursor { x: f32, y: f32, dragging: bool },
+    Click(u8),
+    MouseDown,
+    MouseUp,
+    /// Jump to the nearest button or text box.
+    Snap,
+    /// Get the app in front ready to say where its buttons are.
+    PrepareSnap,
 }
 
 #[derive(Clone, Debug)]
@@ -62,6 +74,10 @@ pub struct View {
 }
 
 const ASLEEP: &str = "Hold up an open palm to start";
+/// Holding a shortcut to repeat it: the wait before it starts, then between presses.
+const REPEAT: (f64, f64) = (0.5, 0.12);
+
+struct Holding { gesture: Gesture, action: Action, next: f64 }
 
 pub struct Controller {
     pub config: Config,
@@ -78,33 +94,69 @@ pub struct Controller {
     sending: Option<Pending>,
     message: String,
     last_scroll: Option<f64>,
+    holding: Vec<Holding>,
+    dragging: bool,
+    /// A drag just ended, so the cursor should stay where it dropped.
+    dropped: bool,
+    recording_since: f64,
+    /// Show every gesture until then.
+    help_until: Option<f64>,
     out: Vec<Effect>,
 }
 
 impl Controller {
     pub fn new(config: Config) -> Self {
         let rec = Recognizer::new(config.timing.clone(), config.motion.clone());
-        Controller { config, rec, front: String::new(), front_name: String::new(), sessions: vec![], selected: None,
+        let mut me = Controller { config, rec, front: String::new(), front_name: String::new(), sessions: vec![], selected: None,
                      recording: false, transcribing: false, target: None, recording_in: String::new(), pending: None,
-                     sending: None, message: ASLEEP.into(), last_scroll: None, out: vec![] }
+                     sending: None, message: ASLEEP.into(), last_scroll: None,
+                     holding: vec![], dragging: false, dropped: false, recording_since: 0.0, help_until: None, out: vec![] };
+        me.update_gestures();
+        me
     }
 
     pub fn set_config(&mut self, config: Config) {
         self.rec.timing = config.timing.clone();
         self.rec.motion = config.motion.clone();
         self.config = config;
-        self.update_scrolling();
+        self.update_gestures();
     }
 
     /// Call whenever a different app comes to the front.
     pub fn set_front_app(&mut self, bundle_id: &str, name: &str) {
         (self.front, self.front_name) = (bundle_id.into(), name.into());
-        self.update_scrolling();
+        self.update_gestures();
     }
 
-    fn update_scrolling(&mut self) {
-        self.rec.scrolling = Gesture::ALL.into_iter()
-            .filter(|g| self.config.action(&self.front, *g) == Some(&Action::Scroll)).collect();
+    /// Tells the recognizer which gestures matter in the app in front.
+    fn update_gestures(&mut self) { let front = self.front.clone(); self.watch_for(&front, false) }
+    pub fn watch_for(&mut self, bundle_id: &str, every_custom: bool) {
+        let c = &self.config;
+        let with = |want: Action| c.all_gestures().into_iter().filter(|g| c.action(bundle_id, *g) == Some(&want)).collect();
+        self.rec.scrolling = with(Action::Scroll);
+        self.rec.toggles = with(Action::ToggleRecord);
+        self.rec.customs = c.custom.iter().filter(|x: &&Custom| every_custom || c.action(bundle_id, Gesture::Custom(x.id)).is_some()).cloned().collect();
+        self.rec.pause_when_away = c.pause_when_away;
+    }
+
+    /// Let go of everything: the mouse button, held keys and any recording.
+    pub fn release_all(&mut self) -> Vec<Effect> {
+        for h in std::mem::take(&mut self.holding) { if let Action::HoldKeys(k) = h.action { self.out.push(Effect::KeysUp(k)) } }
+        if std::mem::take(&mut self.dragging) { self.out.push(Effect::MouseUp) }
+        if self.recording { self.discard() }
+        self.help_until = None;
+        self.rec.reset();
+        std::mem::take(&mut self.out)
+    }
+
+    /// Call with every frame.
+    pub fn tick(&mut self, now: f64) -> Vec<Effect> {
+        for h in &mut self.holding {
+            if let Action::RepeatKeys(k) = &h.action && now >= h.next { h.next = now + REPEAT.1; self.out.push(Effect::Keys(k.clone())) }
+        }
+        if self.help_until.is_some_and(|t| now > t) { self.help_until = None }
+        self.rec.can_discard = self.pending.is_some();
+        std::mem::take(&mut self.out)
     }
 
     pub fn is_recording(&self) -> bool { self.recording }
@@ -116,17 +168,85 @@ impl Controller {
                 self.say("Ready", Sound::Wake);
                 self.out.push(Effect::ListSessions);
             }
-            Event::Sleep => self.message = ASLEEP.into(),
-            Event::Pinch if self.recording => self.stop_recording(now),
-            Event::Pinch => self.start_recording(now),
-            Event::Fist => self.cancel(now),
+            Event::Sleep => {
+                self.pending = None;
+                self.say(ASLEEP, Sound::Cancel);
+            }
+            Event::Fist => self.cancel(),
             Event::Scroll(v) => self.scroll(v, now),
             Event::Do(g) => match self.config.action(&self.front, g).cloned() {
+                Some(a) if a.needs_holding() => self.hold(g, a, now),
+                Some(Action::ToggleRecord) if self.recording => self.stop_recording(),
+                Some(Action::ToggleRecord) => { let name = self.config.gesture_name(g); self.start_recording(&format!("{} again to finish", capital(&name)), now) }
+                Some(Action::Help) => { self.help_until = Some(f64::MAX); self.holding.push(Holding { gesture: g, action: Action::Help, next: now }) }
                 Some(action) => self.perform(action),
-                None => self.message = format!("{} does nothing in {}", capital(g.name()), self.front_name),
+                None => self.message = format!("{} does nothing in {}", capital(&self.config.gesture_name(g)), self.front_name),
             },
+            Event::End(g) => self.end(g, now),
+            Event::Grab => {
+                self.message = "Moving the cursor".into();
+                if self.config.snap { self.out.push(Effect::PrepareSnap) }
+            }
+            Event::Move(x, y) => {
+                self.dropped = false;
+                // Faster hands go further, so small movements can be precise.
+                let boost = (x.hypot(y) / 0.06).clamp(0.5, 2.5);
+                let speed = self.config.motion.cursor_speed * boost;
+                self.out.push(Effect::MoveCursor { x: x * speed, y: y * speed, dragging: self.dragging });
+            }
+            Event::Release => {
+                self.message = "Pinch quickly to click".into();
+                if self.config.snap && !std::mem::take(&mut self.dropped) { self.out.push(Effect::Snap) }
+            }
+            Event::Click(n) => {
+                self.message = if n > 1 { "Double click" } else { "Click" }.into();
+                self.out.push(Effect::Click(n));
+            }
+            Event::DragStart => { self.dragging = true; self.message = "Dragging".into(); self.out.push(Effect::MouseDown) }
+            Event::DragEnd => if std::mem::take(&mut self.dragging) { self.dropped = true; self.message = "Dropped".into(); self.out.push(Effect::MouseUp) },
+            Event::Zoom(n) => {
+                self.message = if n > 0 { "Zoom in" } else { "Zoom out" }.into();
+                for _ in 0..n.unsigned_abs().min(5) { self.out.push(Effect::Keys(if n > 0 { "cmd+=" } else { "cmd+-" }.into())) }
+            }
         }
         std::mem::take(&mut self.out)
+    }
+
+    /// Actions that last as long as the gesture does.
+    fn hold(&mut self, gesture: Gesture, action: Action, now: f64) {
+        if self.config.practice && is_held_back(&action) {
+            self.say(format!("Practice mode: would {}", describe(&action)), Sound::Ready);
+            return;
+        }
+        match &action {
+            Action::Record if self.recording => return,
+            Action::Record => {
+                let stop = if gesture == Gesture::Chin { "Take your finger away" } else { "Let go" };
+                self.start_recording(&format!("{stop} to finish, fist to discard"), now);
+                if !self.recording { return }
+            }
+            Action::HoldKeys(k) => { self.out.push(Effect::KeysDown(k.clone())); self.message = format!("Holding {}", symbols(k)) }
+            Action::RepeatKeys(k) => { self.out.push(Effect::Keys(k.clone())); self.message = format!("Repeating {}", symbols(k)) }
+            _ => return,
+        }
+        self.holding.push(Holding { gesture, action, next: now + REPEAT.0 });
+    }
+
+    fn end(&mut self, gesture: Gesture, now: f64) {
+        let (ended, rest) = std::mem::take(&mut self.holding).into_iter().partition(|h| h.gesture == gesture);
+        self.holding = rest;
+        for h in ended as Vec<Holding> {
+            match h.action {
+                Action::Record if self.recording && now - self.recording_since < self.config.timing.min_recording => {
+                    self.discard();
+                    self.say("Too short, so nothing was recorded", Sound::Cancel);
+                }
+                Action::Record if self.recording => self.stop_recording(),
+                Action::HoldKeys(k) => { self.out.push(Effect::KeysUp(k)); self.message = "Let go".into() }
+                Action::Help => self.help_until = Some(now + 3.0),
+                _ => {}
+            }
+        }
     }
 
     fn say(&mut self, text: impl Into<String>, sound: Sound) {
@@ -137,7 +257,8 @@ impl Controller {
     // ---- actions ----
     fn perform(&mut self, action: Action) {
         match action {
-            Action::Nothing | Action::Scroll => {}
+            Action::Nothing | Action::Scroll | Action::ToggleRecord | Action::Help | Action::Record
+                | Action::HoldKeys(_) | Action::RepeatKeys(_) => {}
             Action::Confirm => self.confirm(),
             Action::Session(n) => match n <= self.sessions.len() {
                 true => self.select(n - 1),
@@ -182,7 +303,7 @@ impl Controller {
 
     fn select(&mut self, i: usize) {
         self.selected = Some(i);
-        self.say("Pinch to dictate", Sound::Select);
+        self.say("Ready to dictate", Sound::Select);
         self.out.push(Effect::FocusSession(self.sessions[i].id.clone()));
     }
 
@@ -200,36 +321,38 @@ impl Controller {
     // ---- recording ----
     fn in_ghostex(&self) -> bool { self.front.eq_ignore_ascii_case(GHOSTEX) }
 
-    fn start_recording(&mut self, now: f64) {
+    fn start_recording(&mut self, how_to_stop: &str, now: f64) {
         if self.transcribing { self.message = "Still transcribing the last one".into(); return }
         self.target = self.selected.filter(|_| self.in_ghostex()).map(|i| self.sessions[i].clone());
-        (self.recording, self.pending) = (true, None);
-        self.rec.set_recording(true, now);
+        (self.recording, self.recording_since, self.pending) = (true, now, None);
+        self.rec.set_recording(true);
         let place = self.target.as_ref().map_or("the focused text box".into(), |s| s.title.clone());
-        self.message = format!("For {place}. Pinch to finish, fist to cancel");
+        self.message = format!("For {place}. {how_to_stop}");
         self.out.push(Effect::HexStart);
     }
 
-    fn stop_recording(&mut self, now: f64) {
+    fn discard(&mut self) {
+        self.recording = false;
+        self.rec.set_recording(false);
+        self.holding.retain(|h| h.action != Action::Record);
+        self.out.push(Effect::HexCancel);
+    }
+
+    fn stop_recording(&mut self) {
         (self.recording, self.transcribing) = (false, true);
-        self.rec.set_recording(false, now);
+        self.rec.set_recording(false);
         self.recording_in = self.front.clone();
         self.message = "Transcribing...".into();
         self.out.push(if self.target.is_some() { Effect::HexStopAndReturn } else { Effect::HexStopAndPaste });
     }
 
-    fn cancel(&mut self, now: f64) {
+    fn cancel(&mut self) {
         if self.recording {
-            self.recording = false;
-            self.rec.set_recording(false, now);
-            self.out.push(Effect::HexCancel);
-            self.say("Recording cancelled", Sound::Cancel);
+            self.discard();
+            self.say("Recording thrown away", Sound::Cancel);
         } else if let Some(p) = self.pending.take() {
             let text = if matches!(p, Pending::Pasted(_)) { "Cancelled; the pasted text stays" } else { "Discarded" };
             self.say(text, Sound::Cancel);
-        } else {
-            self.rec.awake = self.rec.keep_awake;
-            self.say(ASLEEP, Sound::Cancel);
         }
     }
 
@@ -257,17 +380,16 @@ impl Controller {
     }
 
     // ---- outcomes ----
-    pub fn on_reply(&mut self, reply: Reply, now: f64) -> Vec<Effect> {
+    pub fn on_reply(&mut self, reply: Reply) -> Vec<Effect> {
         match reply {
             Reply::HexStarted(Ok(())) => {}
             Reply::HexStarted(Err(e)) => {
                 self.recording = false;
-                self.rec.set_recording(false, now);
+                self.rec.set_recording(false);
                 self.say(format!("Hex didn't start: {e}"), Sound::Error);
             }
             Reply::Transcript(result) => {
                 self.transcribing = false;
-                self.rec.stay_awake(now);
                 match (result, self.target.take()) {
                     (Err(e), _) => self.say(format!("Hex: {e}"), Sound::Error),
                     (Ok(t), _) if t.is_empty() => self.say("No speech heard", Sound::Error),
@@ -280,7 +402,6 @@ impl Controller {
             }
             Reply::Pasted(result) => {
                 self.transcribing = false;
-                self.rec.stay_awake(now);
                 match result {
                     Err(e) => self.say(format!("Hex: {e}"), Sound::Error),
                     Ok(()) => {
@@ -316,6 +437,10 @@ impl Controller {
 
     // ---- display ----
     pub fn view(&self) -> View {
+        if self.help_until.is_some() { return self.help() }
+        if self.rec.paused {
+            return View { state: State::Asleep, title: "Paused".into(), lines: vec![], transcript: None, message: "Look at the screen to carry on".into() };
+        }
         let state = if self.recording { State::Recording } else if self.transcribing { State::Busy }
                     else if self.rec.awake { State::Awake } else { State::Asleep };
         let title = match state {
@@ -335,11 +460,25 @@ impl Controller {
     }
 }
 
+fn symbols(k: &str) -> String { keys::parse(k).map_or(k.into(), |c| c.symbols()) }
+
+impl Controller {
+    /// Every gesture and what it does in this app.
+    fn help(&self) -> View {
+        let mut lines: Vec<(String, bool)> = self.config.all_gestures().into_iter()
+            .filter_map(|g| Some((format!("{}: {}", capital(&self.config.gesture_name(g)), describe(self.config.action(&self.front, g)?)), false)))
+            .collect();
+        lines.extend(["Pinch and move: cursor", "Quick pinch: click", "Both hands pinching: drag or zoom", "Open palm, then fist: turn off"]
+            .map(|t| (t.to_string(), false)));
+        View { state: State::Awake, title: self.front_name.clone(), lines, transcript: None, message: String::new() }
+    }
+}
+
 /// Things practice mode won't do: submit, run commands, or type.
 fn is_held_back(a: &Action) -> bool {
     match a {
         Action::Run(_) | Action::Type(_) => true,
-        Action::Keys(k) => keys::parse(k).is_ok_and(|c| c.key == "return"),
+        Action::Keys(k) | Action::HoldKeys(k) | Action::RepeatKeys(k) => keys::parse(k).is_ok_and(|c| c.key == "return"),
         Action::Steps(s) => s.iter().any(is_held_back),
         _ => false,
     }
@@ -352,6 +491,11 @@ pub fn describe(a: &Action) -> String {
         Action::Keys(k) => format!("press {}", keys::parse(k).map_or(k.clone(), |c| c.symbols())),
         Action::Type(t) => format!("type \"{t}\""),
         Action::Scroll => "scroll".into(),
+        Action::Record => "dictate while held".into(),
+        Action::ToggleRecord => "start or finish dictating".into(),
+        Action::Help => "show all gestures".into(),
+        Action::HoldKeys(k) => format!("keep {} pressed", symbols(k)),
+        Action::RepeatKeys(k) => format!("repeat {}", symbols(k)),
         Action::Confirm => "send, or press Return".into(),
         Action::OpenApp(b) => format!("open {}", crate::config::preset(b).map_or(b.clone(), |p| p.name)),
         Action::OpenUrl(u) => format!("open {u}"),
