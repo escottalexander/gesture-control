@@ -137,6 +137,7 @@ impl Controller {
         self.rec.toggles = with(Action::ToggleRecord);
         self.rec.customs = c.custom.iter().filter(|x: &&Custom| every_custom || c.action(bundle_id, Gesture::Custom(x.id)).is_some()).cloned().collect();
         self.rec.pause_when_away = c.pause_when_away;
+        self.rec.click_finger = c.click_finger;
     }
 
     /// Let go of everything: the mouse button, held keys and any recording.
@@ -200,6 +201,7 @@ impl Controller {
             }
             Event::Click(n) => {
                 self.message = if n > 1 { "Double click" } else { "Click" }.into();
+                self.dropped = true; // you've clicked where you wanted, so don't snap away from it
                 self.out.push(Effect::Click(n));
             }
             Event::DragStart => { self.dragging = true; self.message = "Dragging".into(); self.out.push(Effect::MouseDown) }
@@ -468,6 +470,11 @@ impl Controller {
         let mut lines: Vec<(String, bool)> = self.config.all_gestures().into_iter()
             .filter_map(|g| Some((format!("{}: {}", capital(&self.config.gesture_name(g)), describe(self.config.action(&self.front, g)?)), false)))
             .collect();
+        let flick = match self.config.click_finger {
+            crate::config::ClickFinger::Off => None,
+            f => Some(format!("Pinching, flick {} finger: click", f.name().to_lowercase())),
+        };
+        lines.extend(flick.map(|t| (t, false)));
         lines.extend(["Pinch and move: cursor", "Quick pinch: click", "Both hands pinching: drag or zoom", "Open palm, then fist: turn off"]
             .map(|t| (t.to_string(), false)));
         View { state: State::Awake, title: self.front_name.clone(), lines, transcript: None, message: String::new() }

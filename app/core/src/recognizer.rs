@@ -1,5 +1,5 @@
 //! Turns a stream of camera frames into gesture events. Time is passed in, so it is easy to test.
-use crate::config::{Gesture, Motion, Timing};
+use crate::config::{ClickFinger, Gesture, Motion, Timing};
 use crate::custom::{Custom, Kind, Snap};
 use crate::poses::{Hand, Point, Pose, Scene, dist};
 use std::collections::{BTreeMap, VecDeque};
@@ -40,6 +40,10 @@ const AWAY_TURN: f32 = 0.45;
 /// A pinch must move this far, in palm lengths, before the cursor does.
 const CURSOR_START: f32 = 0.12;
 const CLICK_WITHIN: f64 = 0.45;
+/// How much a finger's reach must change, as a share of its usual reach, to count as a flick.
+const FLICK: f32 = 0.18;
+/// A flick must be over this soon. Longer is just changing your grip.
+const FLICK_WITHIN: f64 = 0.7;
 
 #[derive(Default)]
 struct Track {
@@ -59,7 +63,10 @@ struct Track {
 
 enum Two { Deciding { hands: (Point, Point) }, Drag, Zoom { gap: f32 }, Ignored }
 
-struct Pinching { since: f64, seen: f64, at: Point, /** Palm length when it began. */ size: f32, smooth: Smooth, moved: bool, used: bool, two: Option<Two>, two_seen: f64 }
+/// A finger flicked while pinching: bent and straightened, or the other way round.
+struct Flick { usual: f32, since: Option<f64>, most: f32, frames: u8 }
+
+struct Pinching { flick: Option<Flick>, since: f64, seen: f64, at: Point, /** Palm length when it began. */ size: f32, smooth: Smooth, moved: bool, used: bool, two: Option<Two>, two_seen: f64 }
 
 /// Steadies slow movement and keeps up with fast movement (the "one euro" filter).
 struct Smooth { at: Point, speed: Point, t: f64 }
@@ -96,6 +103,7 @@ pub struct Recognizer {
     /// Gestures that start and finish dictation, so they still work during it.
     pub toggles: Vec<Gesture>,
     pub pause_when_away: bool,
+    pub click_finger: ClickFinger,
     /// Awake, but looking away.
     pub paused: bool,
     recording: bool,
@@ -120,6 +128,12 @@ fn opposite(g: Gesture) -> Gesture {
         Gesture::SwipeUp => Gesture::SwipeDown,
         _ => Gesture::SwipeUp,
     }
+}
+
+/// How far a finger reaches from the wrist, compared with its knuckle.
+fn finger_reach(h: &Hand, f: ClickFinger) -> Option<f32> {
+    let (knuckle, tip) = match f { ClickFinger::Off => return None, ClickFinger::Middle => (9, 12), ClickFinger::Ring => (13, 16), ClickFinger::Little => (17, 20) };
+    Some(dist(h.pts[tip], h.pts[0]) / dist(h.pts[knuckle], h.pts[0]).max(1e-4))
 }
 
 fn pose_gesture(pose: Pose) -> Option<Gesture> {
@@ -158,7 +172,7 @@ impl Held {
 impl Recognizer {
     pub fn new(timing: Timing, motion: Motion) -> Self {
         Recognizer { timing, motion, awake: false, keep_awake: false, scrolling: vec![], customs: vec![], toggles: vec![],
-                     pause_when_away: true, paused: false, recording: false, can_discard: false, t: Track::default(),
+                     pause_when_away: true, click_finger: ClickFinger::Ring, paused: false, recording: false, can_discard: false, t: Track::default(),
                      palm_ready: None, pinch: None, last_click: None, own: Held::default(), both: Held::default(),
                      recent: VecDeque::new(), last_turn: 0.0, away_since: None, blocked: BTreeMap::new() }
     }
@@ -366,7 +380,7 @@ impl Recognizer {
         let in_palms = (at.0 / size, at.1 / size);
         if self.pinch.is_none() {
             if now - self.t.since < self.timing.pinch_hold { return }
-            self.pinch = Some(Pinching { since: self.t.since, seen: now, at, size, smooth: Smooth::new(in_palms, now), moved: false,
+            self.pinch = Some(Pinching { flick: None, since: self.t.since, seen: now, at, size, smooth: Smooth::new(in_palms, now), moved: false,
                                          used: false, two: None, two_seen: now });
         }
         let Some(p) = self.pinch.as_mut() else { return };
@@ -413,6 +427,31 @@ impl Recognizer {
             None => {}
         }
 
+        // Flicking a finger clicks. Meanwhile the cursor waits, so the click lands where you aimed.
+        if let Some(reach) = finger_reach(hand, self.click_finger) {
+            let f = p.flick.get_or_insert(Flick { usual: reach, since: None, most: 0.0, frames: 0 });
+            let change = (reach - f.usual) / f.usual.max(1e-3);
+            let mut clicked = false;
+            match f.since {
+                None if change.abs() > 0.6 * FLICK => (f.since, f.most, f.frames) = (Some(now), change.abs(), 0),
+                None => f.usual += 0.15 * (reach - f.usual),
+                Some(t) => {
+                    f.most = f.most.max(change.abs());
+                    if change.abs() > FLICK { f.frames += 1 }
+                    let back = change.abs() < 0.35 * FLICK;
+                    if back || now - t > FLICK_WITHIN {
+                        clicked = back && f.most > FLICK && f.frames >= 2 && now - t <= FLICK_WITHIN;
+                        if !back { f.usual = reach } // a new grip
+                        f.since = None;
+                        // Carry on from here, so the finger's movement doesn't move the cursor.
+                        (p.at, p.smooth) = (at, Smooth::new(in_palms, now));
+                    }
+                }
+            }
+            let waiting = f.since.is_some();
+            if clicked { p.used = true; let e = self.click(now); events.push(e); return }
+            if waiting { return }
+        }
         if !p.moved {
             if dist(p.at, at) < CURSOR_START * hand.scale { return }
             p.moved = true;
@@ -433,10 +472,14 @@ impl Recognizer {
         // Curling into a fist passes through something like a pinch, so that isn't a click.
         let Some((pose, now)) = next else { return };
         if !p.moved && !p.used && p.seen - p.since < CLICK_WITHIN && pose != Pose::Fist {
-            let double = self.last_click.is_some_and(|t| now - t < 0.9);
-            self.last_click = (!double).then_some(now);
-            events.push(Event::Click(if double { 2 } else { 1 }));
+            let e = self.click(now);
+            events.push(e);
         }
+    }
+    fn click(&mut self, now: f64) -> Event {
+        let double = self.last_click.is_some_and(|t| now - t < 0.9);
+        self.last_click = (!double).then_some(now);
+        Event::Click(if double { 2 } else { 1 })
     }
 
     // ---- swipes and scrolling ----

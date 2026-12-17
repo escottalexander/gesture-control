@@ -24,6 +24,7 @@ Turning your head away pauses them.
 | Both palms | Shows every gesture for the app in front |
 | Swipe up or down | Opens Ghostex or Brave |
 | Pinch and move | Moves the cursor, then snaps to the nearest button or text box |
+| Flick your ring finger while pinching | Click, without letting go. Twice for a double click. The finger can be changed in Tuning |
 | Quick pinch | Click. Twice for a double click |
 | Both hands pinching | Move together to drag, apart to zoom |
 

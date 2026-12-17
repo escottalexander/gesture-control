@@ -178,6 +178,17 @@ impl<'de> Deserialize<'de> for Gesture {
 
 pub type Gestures = BTreeMap<Gesture, Action>;
 
+/// The finger you flick to click while pinching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClickFinger { Off, Middle, Ring, Little }
+impl ClickFinger {
+    pub const ALL: [ClickFinger; 4] = [ClickFinger::Middle, ClickFinger::Ring, ClickFinger::Little, ClickFinger::Off];
+    pub fn name(self) -> &'static str {
+        match self { ClickFinger::Off => "Off", ClickFinger::Middle => "Middle", ClickFinger::Ring => "Ring", ClickFinger::Little => "Little" }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AppProfile {
     pub name: String,
@@ -237,6 +248,7 @@ pub struct Config {
     pub pause_when_away: bool,
     /// Jump to the nearest button or text box when you let go of the cursor.
     pub snap: bool,
+    pub click_finger: ClickFinger,
     pub timing: Timing,
     pub motion: Motion,
     /// Used in any app that doesn't set the gesture itself.
@@ -292,6 +304,7 @@ impl Default for Config {
             motion: Motion::default(),
             pause_when_away: true,
             snap: true,
+            click_finger: ClickFinger::Ring,
             everywhere,
             custom: vec![],
             apps: [GHOSTEX, "com.brave.Browser", "com.tinyspeck.slackmacgap"].into_iter().filter_map(preset).collect(),

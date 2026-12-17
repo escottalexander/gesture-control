@@ -268,6 +268,26 @@ fn pinch_moves_the_cursor_and_quick_pinch_clicks() {
 }
 
 #[test]
+fn flicking_a_finger_clicks_while_pinching() {
+    let pinch = |x: f32, fingers: &'static str| H { x, fingers, ..PINCH };
+    let mut p = Player::awake(true);
+    p.hold(0.3, pinch(0.5, "mrp"));
+    for k in 0..15 { p.step(Some(pinch(0.5 + 0.01 * k as f32, "mrp"))) }
+    let moved = p.log.len();
+    p.hold(0.2, pinch(0.64, "mp")); p.hold(0.3, pinch(0.64, "mrp"));
+    assert_eq!(p.log[moved..], [Effect::Click(1)], "{:?}", &p.log[moved..]);
+    p.hold(0.15, pinch(0.64, "mp")); p.hold(0.4, pinch(0.64, "mrp"));
+    assert_eq!(p.log.last(), Some(&Effect::Click(2)));
+    // Folding it for good is a new grip, not a click, and letting go doesn't snap away from a click.
+    p.log.clear(); p.hold(1.5, pinch(0.64, "mp")); p.hold(0.4, pinch(0.64, "mrp")); p.hold(0.4, PALM);
+    assert!(!p.log.iter().any(|e| matches!(e, Effect::Click(_) | Effect::Snap)), "{:?}", p.log);
+    // Works with the fingers curled too, and a still pinch with a flick isn't also a quick-pinch click.
+    let mut p = Player::awake(true);
+    p.hold(0.4, pinch(0.5, "")); p.hold(0.15, pinch(0.5, "r")); p.hold(0.4, pinch(0.5, "")); p.hold(0.4, PALM);
+    assert_eq!(p.log, [Effect::Click(1)]);
+}
+
+#[test]
 fn second_pinch_drags_or_zooms() {
     let pinch = |x: f32| H { x, ..PINCH };
     let mut p = Player::awake(true);
@@ -481,7 +501,7 @@ fn shortcuts() {
 
 #[test]
 fn trial_scores_hits_misses_and_timeouts() {
-    let mut t = Trial::new("x", &Method::ALL, 15, Rng(7));
+    let mut t = Trial::new("x", &Method::ALL, 16, Rng(7));
     let mut now = 0.0;
     while !t.done {
         now += 0.1;
@@ -504,14 +524,14 @@ fn trial_scores_hits_misses_and_timeouts() {
             "Hold up one finger" => go(Gesture::One), "Hold up three fingers" => go(Gesture::Four), // wrong on purpose
             "Thumbs up and hold" => go(Gesture::ThumbsUp), "Thumbs down and hold" => go(Gesture::ThumbsDown),
             "Finger on your chin" => go(Gesture::Chin), "Quick pinch" => Some(Event::Click(1)),
-            "Pinch and move" => Some(Event::Grab), "Both palms" => go(Gesture::BothPalms), _ => None, // the curl times out
+            "Pinch and move" => Some(Event::Grab), "Pinch, then flick your ring finger" => Some(Event::Click(1)), "Both palms" => go(Gesture::BothPalms), _ => None, // the curl times out
         };
         if let Some(e) = e { t.on_event(e, now); }
     }
     let misses: Vec<_> = t.rows.iter().filter(|r| !r.hit).map(|r| r.got.as_str()).collect();
-    assert_eq!(t.rows.len(), 45);
+    assert_eq!(t.rows.len(), 48);
     assert_eq!(misses.len(), 2);
     assert!(misses.contains(&"four fingers") && misses.contains(&"nothing"));
     let s = summarize(&t.rows);
-    assert_eq!(s.iter().map(|s| s.result.as_str()).collect::<Vec<_>>(), ["13 of 15 (87%)", "15 of 15 (100%)", "15 of 15 (100%)"]);
+    assert_eq!(s.iter().map(|s| s.result.as_str()).collect::<Vec<_>>(), ["14 of 16 (88%)", "16 of 16 (100%)", "16 of 16 (100%)"]);
 }

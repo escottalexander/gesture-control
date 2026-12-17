@@ -61,7 +61,7 @@ fn build(method: Method, n: usize, rng: &mut Rng) -> Vec<Try> {
                ("Two fingers: scroll up", Want::ScrollUp), ("Two fingers: scroll down", Want::ScrollDown),
                ("Hold up one finger", go(Gesture::One)), ("Hold up three fingers", go(Gesture::Three)),
                ("Thumbs up and hold", go(Gesture::ThumbsUp)), ("Thumbs down and hold", go(Gesture::ThumbsDown)),
-               ("Finger on your chin", go(Gesture::Chin)), ("Quick pinch", Want::Event(Event::Click(1))),
+               ("Finger on your chin", go(Gesture::Chin)), ("Quick pinch", Want::Event(Event::Click(1))), ("Pinch, then flick your ring finger", Want::Event(Event::Click(1))),
                ("Pinch and move", Want::Event(Event::Grab)), ("Both palms", go(Gesture::BothPalms)),
                ("Open palm, then curl into a fist", Want::Event(Event::Sleep))];
     let mut out = vec![];

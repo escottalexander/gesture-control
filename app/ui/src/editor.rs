@@ -1,7 +1,7 @@
 //! The settings window: what each gesture does in each app, tuning, and accuracy tests.
 use crate::engine::{CameraState, Changed, Engine, Mode, config_path};
 use crate::hud::{drawing, seeing, state_color};
-use gesture_core::config::{Action, AppProfile, Config, GHOSTEX, Gesture, Gestures, Motion, Timing, preset};
+use gesture_core::config::{Action, ClickFinger, AppProfile, Config, GHOSTEX, Gesture, Gestures, Motion, Timing, preset};
 use gesture_core::controller::{State, capital, describe};
 use gesture_core::custom::{Kind, Parts};
 use gesture_core::keys;
@@ -292,7 +292,7 @@ impl Editor {
             .child(div().flex().flex_col().border_1().border_color(border).rounded_lg()
                 .children(self.engine.read(cx).ctl.config.all_gestures().into_iter().enumerate().map(|(i, g)| self.row(i, g, cx))))
             .child(div().text_sm().text_color(muted).child(
-                "These work everywhere: hold an open palm to turn gestures on, and curl it into a fist to turn them off. Pinch and move for the cursor, pinch quickly to click. Pinch with both hands and move them together to drag, or apart to zoom. A fist discards what you dictated."))
+                "These work everywhere: hold an open palm to turn gestures on, and curl it into a fist to turn them off. Pinch and move for the cursor. To click, flick your ring finger while pinching, or pinch quickly. Pinch with both hands and move them together to drag, or apart to zoom. A fist discards what you dictated."))
             .into_any_element()
     }
 
@@ -429,6 +429,10 @@ impl Editor {
             .child(div().flex().flex_col().border_1().border_color(border).rounded_lg()
                 .child(switch_row("Pause when I look away", "Ignores gestures while your head is turned.", border, muted, false)
                     .child(Switch::new("away").checked(config.pause_when_away).on_click(cx.listener(|me, on: &bool, _, cx| { let on = *on; me.engine.update(cx, |e, cx| e.edit(cx, |c| c.pause_when_away = on)) }))))
+                .child(switch_row("Click by flicking", "While pinching, flick this finger to click. The cursor waits meanwhile.", border, muted, true)
+                    .child(div().flex().gap_1().children(ClickFinger::ALL.into_iter().enumerate().map(|(i, f)| Button::new(("finger", i)).small().label(f.name())
+                        .map(|b| if f == config.click_finger { b.primary() } else { b.outline() })
+                        .on_click(cx.listener(move |me, _, _, cx| me.engine.update(cx, |e, cx| e.edit(cx, |c| c.click_finger = f))))))))
                 .child(switch_row("Snap the cursor", "Jumps to the nearest button or text box when you let go.", border, muted, true)
                     .child(Switch::new("snap").checked(config.snap).on_click(cx.listener(|me, on: &bool, _, cx| { let on = *on; me.engine.update(cx, |e, cx| e.edit(cx, |c| c.snap = on)) })))))
             .child(div().flex().flex_col().border_1().border_color(border).rounded_lg()
