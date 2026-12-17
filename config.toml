@@ -1,0 +1,40 @@
+# Gesture Control settings. Restart the app after changing anything.
+
+[camera]
+index = 0
+width = 640
+height = 480
+
+[apps.ghostex]            # palm swipe up
+bundle_id = "com.madda.ghostex.host"
+
+[apps.browser]            # palm swipe down
+bundle_id = "com.brave.browser"
+next_tab = "ctrl+tab"
+previous_tab = "ctrl+shift+tab"
+address_bar = "cmd+l"
+
+[ghostex]
+# Sessions for fingers 1-4, e.g. ["S85:P87hn:G36mm"]. Empty slots are filled
+# with Ghostex's own session order, refreshed each time you wake gesture control.
+pins = []
+
+[hex]
+path = "/Applications/Hex.app/Contents/MacOS/hex"
+
+[timing]                  # seconds
+wake_hold = 0.5
+pinch_hold = 0.12
+fist_hold = 0.4
+count_hold = 0.5
+thumb_hold = 0.7
+scroll_hold = 0.25
+awake_for = 7.0           # goes back to sleep after this long without a gesture
+min_recording = 0.7       # ignore a second pinch sooner than this
+
+[motion]                  # distances are in palm lengths, so camera distance doesn't matter
+swipe_distance = 1.1
+swipe_window = 0.4
+swipe_cooldown = 1.0      # ignores the hand coming back
+scroll_deadzone = 0.25
+scroll_speed = 1400       # pixels per second for each palm length of offset

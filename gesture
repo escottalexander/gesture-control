@@ -1,0 +1,13 @@
+#!/bin/zsh
+# Usage: ./gesture [run [--live] [--mode all|focus|count|swipe] | trial | idle | report]
+cd "${0:A:h}" || exit 1
+if ! command -v uv >/dev/null; then
+  echo "This needs uv. Install it with: brew install uv"
+  exit 1
+fi
+model=models/hand_landmarker.task
+if [[ ! -s $model ]]; then
+  mkdir -p models
+  curl -fL -o $model https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task || exit 1
+fi
+exec uv run python -m gesture_control "$@"
