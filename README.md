@@ -3,6 +3,8 @@
 Control Ghostex, Brave and Hex dictation with hand gestures, using MediaPipe and the webcam.
 Frames are processed on this Mac and never saved.
 
+This is the Python version. The Mac app with a settings window is in [app](app/README.md).
+
 **Start it from Terminal, not a Ghostex terminal.** Ghostex only accepts messages sent as you from
 outside its own sessions. Double-click `Gesture Control.command`, or:
 

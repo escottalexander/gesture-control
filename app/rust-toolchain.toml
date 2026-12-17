@@ -1,0 +1,4 @@
+# gpui 0.3.0 uses drop_guard, which Rust 1.99 and older do not have.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"

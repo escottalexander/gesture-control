@@ -1,0 +1,13 @@
+[package]
+name = "gesture-mac"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gesture-core = { path = "../core" }
+block2 = "0.6"
+libloading = "0.9"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
+serde_json = "1"

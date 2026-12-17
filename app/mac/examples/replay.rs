@@ -1,0 +1,22 @@
+//! cargo run -p gesture-mac --example replay -- list.txt resources-folder
+use gesture_mac::camera::{Source, Tracker};
+use std::{sync::mpsc, time::Instant};
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let (tx, rx) = mpsc::channel();
+    let (start, mut last, mut n) = (Instant::now(), String::new(), 0);
+    let _tracker = Tracker::start(Source::Replay((&a[1]).into()), (&a[2]).into(), move |u| { let _ = tx.send(u); });
+    for u in rx {
+        match u {
+            Ok(u) => {
+                n += 1;
+                let pose = u.hand.map_or("no hand", |h| h.pose.label()).to_string();
+                if pose != last { println!("frame {n}: {pose}"); last = pose }
+            }
+            Err(e) => { println!("{e}: {n} frames in {:.1}s", start.elapsed().as_secs_f32()); break }
+        }
+    }
+    println!("cameras: {:?}", gesture_mac::camera::names());
+    println!("front: {:?}, can press keys: {}", gesture_mac::actions::front_app(), gesture_mac::actions::can_press_keys());
+}
