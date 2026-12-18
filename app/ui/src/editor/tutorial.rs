@@ -122,7 +122,7 @@ impl Editor {
         let what = match what {
             Some((label, control)) => div().flex().flex_col().items_start().gap_2().pt_4().border_t_1().border_color(border)
                 .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label)).child(control),
-            None => div().pt_4().border_t_1().border_color(border).text_sm().text_color(muted).child("A different gesture can do this: see Basics."),
+            None => div().pt_4().border_t_1().border_color(border).text_sm().text_color(muted).child("A different gesture can do this: see Controls."),
         };
 
         page.child(card()

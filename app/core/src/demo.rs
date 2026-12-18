@@ -13,7 +13,7 @@ pub struct Demo {
     pub caption: String,
 }
 
-/// The things on the Basics page worth showing.
+/// The things on the Controls page worth showing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Basic { TurnOn, TurnOff, Cursor, Click(ClickFinger), RightClick, TwoHands, Scroll(ScrollWith) }
 
@@ -120,7 +120,7 @@ pub fn gesture(g: Gesture, mine: Option<&Custom>, t: f32) -> Demo {
     }
 }
 
-/// How to do the things on the Basics page.
+/// How to do the things on the Controls page.
 pub fn basic(b: Basic, t: f32) -> Demo {
     let u = (t % LOOP) / LOOP;
     let at = (0.5, 0.62);

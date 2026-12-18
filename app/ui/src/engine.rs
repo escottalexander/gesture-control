@@ -47,7 +47,7 @@ pub struct Engine {
     /// Goes up each time the camera restarts, so late frames from the old one are ignored.
     generation: u32,
     to_ui: Sender<(u32, Message)>,
-    to_worker: std::sync::mpsc::Sender<(Effect, String)>,
+    to_worker: std::sync::mpsc::Sender<(Effect, String, gesture_core::config::Dictation)>,
     front: String,
     replay: Option<PathBuf>,
     /// Samples being saved for study.
@@ -91,10 +91,10 @@ fn resources() -> PathBuf {
 impl Engine {
     pub fn new(replay: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let (to_ui, from_threads) = async_channel::unbounded();
-        let (to_worker, jobs) = std::sync::mpsc::channel::<(Effect, String)>();
+        let (to_worker, jobs) = std::sync::mpsc::channel::<(Effect, String, gesture_core::config::Dictation)>();
         let replies = to_ui.clone();
-        std::thread::spawn(move || for (effect, hex) in jobs {
-            if let Some(r) = actions::perform_slow(effect, &hex) { let _ = replies.send_blocking((0, Message::Reply(r))); }
+        std::thread::spawn(move || for (effect, hex, dictation) in jobs {
+            if let Some(r) = actions::perform_slow(effect, &hex, &dictation) { let _ = replies.send_blocking((0, Message::Reply(r))); }
         });
         cx.spawn(async move |this, cx| {
             while let Ok((generation, message)) = from_threads.recv().await {
@@ -219,7 +219,7 @@ impl Engine {
         for effect in effects {
             match actions::perform_now(effect) {
                 Ok(None) => {}
-                Ok(Some(slow)) => { let _ = self.to_worker.send((slow, self.ctl.config.hex_path.clone())); }
+                Ok(Some(slow)) => { let _ = self.to_worker.send((slow, self.ctl.config.hex_path.clone(), self.ctl.config.dictation.clone())); }
                 Err(e) => {
                     // Moving the cursor or scrolling would otherwise fail many times a second.
                     if self.last_failure.is_some_and(|t| t.elapsed().as_secs() < 4) { break }
@@ -369,7 +369,7 @@ impl Engine {
         self.tracker = None;
         // Wait for this one: otherwise Hex would keep recording after the app is gone.
         for effect in self.ctl.release_all() {
-            if let Ok(Some(slow)) = actions::perform_now(effect) { actions::perform_slow(slow, &self.ctl.config.hex_path); }
+            if let Ok(Some(slow)) = actions::perform_now(effect) { actions::perform_slow(slow, &self.ctl.config.hex_path, &self.ctl.config.dictation); }
         }
     }
 }

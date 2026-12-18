@@ -112,8 +112,8 @@ impl Player {
                     self.c.on_reply(Reply::Sessions(Ok(list)));
                     continue;
                 }
-                Effect::HexStart => Some(Reply::HexStarted(Ok(()))),
-                Effect::HexStopAndPaste => Some(Reply::Pasted(Ok(()))),
+                Effect::DictateStart => Some(Reply::DictateStarted(Ok(()))),
+                Effect::DictateStop => Some(Reply::Pasted(Ok(()))),
                 Effect::OpenApp(b) => { let b = b.clone(); self.front(&b); None }
                 _ => None,
             };
@@ -189,7 +189,7 @@ fn pick_dictate_then_thumbs_up_presses_return() {
     // Hex pastes into the picked session's box, like dictating by hand; thumbs up then presses Return there.
     let mut p = Player::awake();
     p.hold(0.7, up("im")); p.dictate();
-    assert_eq!(p.log, [Effect::FocusSession("r2".into()), Effect::HexStart, Effect::HexStopAndPaste]);
+    assert_eq!(p.log, [Effect::FocusSession("r2".into()), Effect::DictateStart, Effect::DictateStop]);
     p.hold(1.0, THUMB);
     assert_eq!(p.keys(), ["return"], "{:?}", p.log);
 }
@@ -200,9 +200,9 @@ fn finger_on_chin_records_until_it_leaves() {
     p.hold(3.0, CHIN);
     for _ in 0..10 { p.hold(0.2, H { x: 0.8, ..CHIN }); p.hold(0.3, CHIN) } // wobbles
     p.gone(0.3); p.hold(0.5, CHIN);
-    assert_eq!(p.log, [Effect::HexStart]);
+    assert_eq!(p.log, [Effect::DictateStart]);
     p.gone(1.2);
-    assert_eq!(p.log, [Effect::HexStart, Effect::HexStopAndPaste]);
+    assert_eq!(p.log, [Effect::DictateStart, Effect::DictateStop]);
     // Held somewhere else, one finger is just one finger.
     p.log.clear(); p.hold(0.7, H { y: 0.6, x: 0.8, ..CHIN });
     assert_eq!(p.log, [Effect::FocusSession("r1".into())]);
@@ -212,18 +212,18 @@ fn finger_on_chin_records_until_it_leaves() {
     assert_eq!(p.log, []);
     let mut p = Player::awake();
     p.hold(0.45, CHIN); p.gone(1.5);
-    assert_eq!(p.log, [Effect::HexStart, Effect::HexStopAndPaste]); // 0.8 s grace counts as held
+    assert_eq!(p.log, [Effect::DictateStart, Effect::DictateStop]); // 0.8 s grace counts as held
 }
 
 #[test]
 fn fist_from_the_chin_discards_but_lowering_the_hand_does_not() {
     let mut p = Player::awake();
     p.hold(1.0, CHIN); p.hold(1.0, H { fingers: "", ..CHIN });
-    assert_eq!(p.log, [Effect::HexStart, Effect::HexCancel]);
+    assert_eq!(p.log, [Effect::DictateStart, Effect::DictateCancel]);
     p.log.clear(); p.hold(0.5, up("tp")); p.hold(1.0, CHIN);
     for k in 0..12 { p.step(Some(H { fingers: "", y: 0.88 + 0.03 * k as f32, ..CHIN })) }
     p.gone(1.0);
-    assert_eq!(p.log, [Effect::HexStart, Effect::HexStopAndPaste], "{:?}", p.main_events());
+    assert_eq!(p.log, [Effect::DictateStart, Effect::DictateStop], "{:?}", p.main_events());
 }
 
 #[test]
@@ -586,7 +586,7 @@ fn your_own_held_gesture() {
     cfg.custom = vec![c.clone()];
     p.c.set_config(cfg);
     p.hold(2.0, H { x: 0.3, ..up("ip") }); p.gone(1.0);
-    assert_eq!(p.log, [Effect::HexStart, Effect::HexStopAndPaste]);
+    assert_eq!(p.log, [Effect::DictateStart, Effect::DictateStop]);
     // Remaking a built-in one, or the same one again, says so.
     let (_, notes) = record(Parts::OneHand, Kind::Hold, &[], |_, _| hands(up("im"), None));
     assert!(notes[0].contains("two fingers"));
@@ -658,7 +658,7 @@ fn a_movement_survives_losing_the_hand_in_front_of_your_face() {
 fn return_only_goes_to_the_app_that_got_the_paste() {
     let mut p = Player::awake();
     p.front(BRAVE); p.dictate();
-    assert_eq!(p.log, [Effect::HexStart, Effect::HexStopAndPaste]);
+    assert_eq!(p.log, [Effect::DictateStart, Effect::DictateStop]);
     p.front("com.apple.mail"); p.hold(1.0, THUMB);
     assert_eq!(p.keys(), [""; 0]);
     p.front(BRAVE); p.hold(0.4, up("tp")); p.hold(1.0, THUMB);
@@ -1036,3 +1036,14 @@ fn the_tutorial_follows_your_setup() {
     for s in all { assert!(!s.demo(&c, 0.5).caption.is_empty(), "{s:?}") }
 }
 
+
+#[test]
+fn dictation_can_drive_any_app() {
+    let c = Config::parse("hex_path = \"/x/hex\"\n[dictation]\nwith = \"keys\"\nkeys = \"right option\"\nhold = true").unwrap();
+    assert_eq!((c.hex_path.as_str(), c.dictation.with, c.dictation.keys.as_str(), c.dictation.hold), ("/x/hex", gesture_core::config::DictateWith::Keys, "right option", true));
+    assert_eq!(c.dictation.cancel_keys, "escape");
+    assert_eq!(Config::default().dictation.with, gesture_core::config::DictateWith::Hex, "Hex stays the default");
+    use gesture_core::keys::valid;
+    assert!(valid("alt+space").is_ok() && valid("Right Option").is_ok() && valid("right_cmd").is_ok() && valid("fn").is_ok() && valid("f18").is_ok());
+    assert!(valid("right banana").is_err());
+}

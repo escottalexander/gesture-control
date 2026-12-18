@@ -13,7 +13,29 @@ const CODES: &[(&str, u16)] = &[
     ("f5", 96), ("f6", 97), ("f7", 98), ("f3", 99), ("f8", 100), ("f9", 101), ("f11", 103), ("f10", 109),
     ("f12", 111), ("home", 115), ("pageup", 116), ("delete", 117), ("f4", 118), ("end", 119), ("f2", 120),
     ("pagedown", 121), ("f1", 122), ("left", 123), ("right", 124), ("down", 125), ("up", 126),
+    ("f13", 105), ("f14", 107), ("f15", 113), ("f16", 106), ("f17", 64), ("f18", 79), ("f19", 80), ("f20", 90),
 ];
+
+/// Modifier keys pressed on their own, as dictation apps often use: name, key code, and the flags
+/// macOS reports while it's down (the modifier plus which side it is).
+const MODIFIERS: &[(&str, u16, u64)] = &[
+    ("right option", 61, (1 << 19) | 0x40), ("left option", 58, (1 << 19) | 0x20),
+    ("right command", 54, (1 << 20) | 0x10), ("left command", 55, (1 << 20) | 0x08),
+    ("right shift", 60, (1 << 17) | 0x04), ("left shift", 56, (1 << 17) | 0x02),
+    ("right control", 62, (1 << 18) | 0x2000), ("left control", 59, (1 << 18) | 0x01),
+    ("fn", 63, 1 << 23),
+];
+
+/// A modifier key on its own, such as "right option": its key code and the flags while it's down.
+pub fn lone_modifier(text: &str) -> Option<(u16, u64)> {
+    let t = text.trim().to_lowercase().replace(['_', '-'], " ").replace(" alt", " option").replace(" cmd", " command").replace(" ctrl", " control");
+    MODIFIERS.iter().find(|(n, _, _)| *n == t).map(|&(_, code, flags)| (code, flags))
+}
+
+/// Whether a shortcut is one that can be pressed: a combo such as "cmd+shift+d", or a modifier alone.
+pub fn valid(text: &str) -> Result<(), String> {
+    if lone_modifier(text).is_some() { Ok(()) } else { parse(text).map(|_| ()) }
+}
 
 pub fn parse(text: &str) -> Result<Combo, String> {
     let mut c = Combo { cmd: false, ctrl: false, alt: false, shift: false, key: String::new(), code: 0 };

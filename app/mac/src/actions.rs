@@ -1,5 +1,6 @@
 //! Key presses, the cursor, scrolling, sounds and other apps. Functions marked "main thread" must be called there.
 use gesture_core::controller::{Effect, Reply, Session, Sound};
+use gesture_core::config::{DictateWith, Dictation};
 use gesture_core::keys;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -53,6 +54,16 @@ fn post(event: Ref) {
     unsafe { CGEventPost(0, event); CFRelease(event) }
 }
 fn press(combo: &str, steps: &[bool]) -> Result<(), String> {
+    if let Some((code, flags)) = keys::lone_modifier(combo) {
+        for &down in steps {
+            unsafe {
+                let e = CGEventCreateKeyboardEvent(std::ptr::null(), code, down);
+                if !e.is_null() { CGEventSetFlags(e, if down { flags } else { 0 }) }
+                post(e);
+            }
+        }
+        return Ok(());
+    }
     let c = keys::parse(combo)?;
     let flags = [(c.cmd, 1u64 << 20), (c.shift, 1 << 17), (c.ctrl, 1 << 18), (c.alt, 1 << 19)]
         .iter().filter(|f| f.0).map(|f| f.1).sum::<u64>() | c.special_flags();
@@ -237,13 +248,46 @@ pub fn parse_sessions(json: &str) -> Result<Vec<Session>, String> {
         .filter_map(|s| Some(Session { id: s["globalRef"].as_str()?.into(),
                                        title: s["title"].as_str().unwrap_or("Untitled").into() })).collect())
 }
+#[derive(Clone, Copy, PartialEq)]
+enum Step { Start, Stop, Cancel }
+
+/// Drives whichever dictation app is set up.
+fn dictate(hex: &str, d: &Dictation, step: Step) -> Result<(), String> {
+    let keys_ok = || if can_press_keys() { Ok(()) } else { Err("needs Accessibility access".to_string()) };
+    match d.with {
+        DictateWith::Hex => {
+            let word = match step { Step::Start => "start", Step::Stop => "stop", Step::Cancel => "cancel" };
+            ok(run(hex, &["dictation", word], 15)).map(|_| ())
+        }
+        DictateWith::Keys => {
+            keys_ok()?;
+            if d.keys.trim().is_empty() { return Err("choose its shortcut in Settings".into()) }
+            match (step, d.hold) {
+                (Step::Start, true) => press(&d.keys, &[true]),
+                (Step::Start | Step::Stop, false) => press(&d.keys, &[true, false]),
+                (Step::Stop, true) => press(&d.keys, &[false]),
+                (Step::Cancel, hold) => {
+                    if !d.cancel_keys.trim().is_empty() { press(&d.cancel_keys, &[true, false])? }
+                    if hold { press(&d.keys, &[false]) } else if d.cancel_keys.trim().is_empty() { press(&d.keys, &[true, false]) } else { Ok(()) }
+                }
+            }
+        }
+        DictateWith::Commands => {
+            let command = match step { Step::Start => &d.start, Step::Stop => &d.stop, Step::Cancel => &d.cancel };
+            if command.trim().is_empty() { return if step == Step::Cancel { Ok(()) } else { Err("set its commands in Settings".into()) } }
+            ok(run("/bin/zsh", &["-lc", command], 30)).map(|_| ())
+        }
+    }
+}
+
 /// Blocks until done. Call these one at a time, so a Hex start always finishes before its stop.
-pub fn perform_slow(effect: Effect, hex: &str) -> Option<Reply> {
+/// `hex` is where Hex is.
+pub fn perform_slow(effect: Effect, hex: &str, d: &Dictation) -> Option<Reply> {
     let fail = |what: &str, r: Result<String, String>| r.err().map(|e| Reply::Failed(format!("{what}: {e}")));
     match effect {
-        Effect::HexStart => Some(Reply::HexStarted(ok(run(hex, &["dictation", "start"], 15)).map(|_| ()))),
-        Effect::HexStopAndPaste => Some(Reply::Pasted(ok(run(hex, &["dictation", "stop"], 15)).map(|_| ()))),
-        Effect::HexCancel => fail("Hex", ok(run(hex, &["dictation", "cancel"], 15))),
+        Effect::DictateStart => Some(Reply::DictateStarted(dictate(hex, d, Step::Start))),
+        Effect::DictateStop => Some(Reply::Pasted(dictate(hex, d, Step::Stop))),
+        Effect::DictateCancel => dictate(hex, d, Step::Cancel).err().map(|e| Reply::Failed(format!("{}: {e}", d.app()))),
         Effect::ListSessions => Some(Reply::Sessions(
             ghostex().and_then(|g| ok(run(&g, &["sessions", "--json"], 15))).and_then(|j| parse_sessions(&j)))),
         Effect::FocusSession(id) => fail("Couldn't show that session", ghostex().and_then(|g| ok(run(&g, &["focus", &id], 15)))),

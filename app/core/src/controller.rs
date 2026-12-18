@@ -11,9 +11,9 @@ pub enum Sound { Wake, Select, Ready, Sent, Cancel, Error }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     Sound(Sound),
-    HexStart,
-    HexStopAndPaste,
-    HexCancel,
+    DictateStart,
+    DictateStop,
+    DictateCancel,
     ListSessions,
     FocusSession(String),
     Keys(String),
@@ -34,7 +34,7 @@ pub enum Effect {
 
 #[derive(Clone, Debug)]
 pub enum Reply {
-    HexStarted(Result<(), String>),
+    DictateStarted(Result<(), String>),
     Pasted(Result<(), String>),
     Sessions(Result<Vec<Session>, String>),
     Failed(String),
@@ -356,16 +356,16 @@ impl Controller {
         if self.transcribing { self.message = "Still transcribing the last one".into(); return }
         (self.recording, self.recording_since, self.pending) = (true, now, None);
         self.rec.set_recording(true);
-        // Hex pastes where you're typing, as it does when you dictate by hand.
+        // The dictation app pastes where you're typing, as it does when you dictate by hand.
         self.message = format!("For the focused text box. {how_to_stop}");
-        self.out.push(Effect::HexStart);
+        self.out.push(Effect::DictateStart);
     }
 
     fn discard(&mut self) {
         self.recording = false;
         self.rec.set_recording(false);
         self.holding.retain(|h| h.action != Action::Record);
-        self.out.push(Effect::HexCancel);
+        self.out.push(Effect::DictateCancel);
     }
 
     fn stop_recording(&mut self) {
@@ -373,7 +373,7 @@ impl Controller {
         self.rec.set_recording(false);
         self.recording_in = self.front.clone();
         self.message = "Transcribing...".into();
-        self.out.push(Effect::HexStopAndPaste);
+        self.out.push(Effect::DictateStop);
     }
 
     fn cancel(&mut self) {
@@ -402,19 +402,19 @@ impl Controller {
     // ---- outcomes ----
     pub fn on_reply(&mut self, reply: Reply) -> Vec<Effect> {
         match reply {
-            Reply::HexStarted(Ok(())) => {}
-            Reply::HexStarted(Err(e)) => {
+            Reply::DictateStarted(Ok(())) => {}
+            Reply::DictateStarted(Err(e)) => {
                 self.recording = false;
                 self.rec.set_recording(false);
-                self.say(format!("Hex didn't start: {e}"), Sound::Error);
+                self.say(format!("{} didn't start: {e}", self.config.dictation.app()), Sound::Error);
             }
             Reply::Pasted(result) => {
                 self.transcribing = false;
                 match result {
-                    Err(e) => self.say(format!("Hex: {e}"), Sound::Error),
+                    Err(e) => self.say(format!("{}: {e}", self.config.dictation.app()), Sound::Error),
                     Ok(()) => {
                         self.pending = Some(Pending::Pasted(self.recording_in.clone()));
-                        self.message = "Hex is pasting. Thumbs up presses Return".into();
+                        self.message = "Pasting. Thumbs up presses Return".into();
                     }
                 }
             }

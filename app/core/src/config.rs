@@ -174,6 +174,50 @@ impl<'de> Deserialize<'de> for Gesture {
 
 pub type Gestures = BTreeMap<Gesture, Action>;
 
+/// What dictates when you put a finger on your chin.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DictateWith { #[default] Hex, Keys, Commands }
+impl DictateWith {
+    pub const ALL: [DictateWith; 3] = [DictateWith::Hex, DictateWith::Keys, DictateWith::Commands];
+    pub fn name(self) -> &'static str {
+        match self { DictateWith::Hex => "Hex", DictateWith::Keys => "Keyboard shortcut", DictateWith::Commands => "Commands" }
+    }
+    pub fn how(self) -> &'static str {
+        match self {
+            DictateWith::Hex => "Starts and stops Hex directly. Hex pastes where you're typing.",
+            DictateWith::Keys => "Presses your dictation app's own shortcut: Superwhisper, Wispr Flow, MacWhisper and the like. Set the app to paste where you're typing.",
+            DictateWith::Commands => "Runs a command to start, one to stop, and one to throw it away, for apps you control from the Terminal.",
+        }
+    }
+}
+
+/// How dictation is driven. Hex's location is `hex_path`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Dictation {
+    pub with: DictateWith,
+    /// The dictation app's shortcut, such as "alt+space" or "right option".
+    pub keys: String,
+    /// Held down while dictating, for apps that listen while the key is down. Otherwise it's
+    /// pressed once to start and again to stop.
+    pub hold: bool,
+    /// Throws dictation away. Empty presses nothing.
+    pub cancel_keys: String,
+    pub start: String,
+    pub stop: String,
+    pub cancel: String,
+}
+impl Default for Dictation {
+    fn default() -> Self {
+        Dictation { with: DictateWith::Hex, keys: String::new(), hold: false, cancel_keys: "escape".into(), start: String::new(), stop: String::new(), cancel: String::new() }
+    }
+}
+impl Dictation {
+    /// What to call it in messages.
+    pub fn app(&self) -> &'static str { if self.with == DictateWith::Hex { "Hex" } else { "Dictation" } }
+}
+
 /// How you scroll. Styles that use a finger count take that gesture over, like the cursor's pinch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -350,6 +394,7 @@ pub struct Config {
     /// Ghostex session refs that always come first, so finger numbers stay put.
     pub pinned_sessions: Vec<String>,
     pub hex_path: String,
+    pub dictation: Dictation,
     /// Ignore gestures while your head is turned away.
     pub pause_when_away: bool,
     /// The floating panel in the corner of the screen. Hidden, it still shows every gesture when asked.
@@ -419,6 +464,7 @@ impl Default for Config {
             camera: String::new(),
             pinned_sessions: vec![],
             hex_path: "/Applications/Hex.app/Contents/MacOS/hex".into(),
+            dictation: Dictation::default(),
             timing: Timing::default(),
             motion: Motion::default(),
             pause_when_away: true,
