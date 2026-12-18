@@ -9,39 +9,51 @@ Needs macOS 15 or later on Apple silicon. Pictures from the camera are processed
 
 Needs [rustup](https://rustup.rs) and Xcode's command line tools. The first build downloads Rust 1.100.1,
 MediaPipe and the hand and face models. Open the app from Finder, then allow Camera and Accessibility when asked.
-Don't start it from a Ghostex terminal: Ghostex refuses messages sent as you from inside its own sessions.
 
 ## Use
 
-Hold up an open palm to turn gestures on. They stay on until you show an open palm and curl it into a fist.
+Raise your hand, fingers up with the thumb out or alongside, to turn gestures on. They stay on until you raise your hand and curl it into a fist.
 Turning your head away pauses them.
 
 | Gesture | What it does at first |
 |---|---|
-| Finger on your chin | Dictates with [Hex](https://hex.kitlangton.com) until you take it away. A fist right there discards it |
-| Thumbs up | Sends what you dictated, or presses Return |
+| Finger on your chin | Dictates with [Hex](https://hex.kitlangton.com) until you take it away, and Hex pastes into the text box you're in. A fist right there discards it |
+| Thumbs up | Presses Return, to send what Hex pasted |
 | Thumbs down | Undo |
 | Both palms | Shows every gesture for the app in front |
 | Swipe up or down | Opens Ghostex or Brave |
-| Pinch and move | Moves the cursor, then snaps to the nearest button or text box |
-| Flick your ring finger while pinching | Click, without letting go. Twice for a double click. The finger can be changed in Tuning |
-| Quick pinch | Click. Twice for a double click |
+| Pinch and move | Moves the cursor (another shape can be chosen in Basics) |
+| Touch your pinky to the pinch while pinching | Click, without letting go. Twice for a double click. Can be changed to flicking a finger in Basics |
+| Touch your middle finger to the pinch while pinching | Right click |
 | Both hands pinching | Move together to drag, apart to zoom |
+| Fist in one hand, swipe with the other | Left or right: previous or next desktop. Up: Mission Control. Down: this app's windows |
 
-Everything except the cursor and turning on and off can be changed, for all apps or for one app. A shortcut can be
-pressed once, repeated, or kept down while you hold the gesture.
+Everything except the cursor and turning on and off can be changed, for all apps or for one app. The **Mac** menu has ready-made Mac actions: desktops, Mission Control,
+Spotlight, switching apps, full screen, screenshots, locking the screen and more.
+
+Click a gesture's name for its own settings: switch it off, change how long to hold it or how far to swipe, or
+record your own way of doing it.
+
+**Basics** chooses what turns gestures on and off and what shape moves the cursor, and sets up a **modifier hand**:
+hold a fist (or another shape) with one hand, and the other hand's gestures switch to a second set. **Combos** are
+two gestures in a row, set per app.
+
+**Steady while walking** senses the rhythm of your steps and then follows your hand relative to your head, side to side and up and down. Standing still, moving your head moves nothing.
 
 **Your gestures** makes new ones by example: one hand, two hands, your face, or a hand near your face, either held
-still or as a movement.
+still or as a movement. Do it three times after a 3-2-1 countdown, replay each try and redo the odd one out, try it
+live against a match meter, pick what it does, and keep it.
 
-**Try it** highlights the matching row without doing anything. **Practice mode** starts on, and holds back sending,
-Return, typing and commands. The cursor, clicks and other shortcuts still work, so a click can still press a Send button.
+When a gesture nearly matches, the panel says so ("Almost Swipe right: sweep a little farther", "hold your hand upright").
+
+**Try it** highlights the matching row without doing anything. **Tuning > Record samples** saves 30 seconds of
+tracked points (never video) for a gesture that keeps getting missed.
 
 Settings are in `~/Library/Application Support/Gesture Control/config.toml`. Your own gestures are beside it in
-`my-gestures.toml`, and test results in `trials.tsv`.
+`my-gestures.toml`.
 
 ## Code
 
-- `core`: gesture recognition, settings and accuracy tests. No Mac or window code. `cargo test -p gesture-core`
+- `core`: gesture recognition and settings. No Mac or window code. `cargo test -p gesture-core`
 - `mac`: camera, MediaPipe, key presses, the cursor, Hex and Ghostex.
 - `ui`: the settings window and floating panel, in GPUI.

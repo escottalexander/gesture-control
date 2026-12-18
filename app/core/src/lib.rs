@@ -2,7 +2,8 @@
 pub mod config;
 pub mod controller;
 pub mod custom;
+pub mod capture;
+pub mod demo;
 pub mod keys;
 pub mod poses;
 pub mod recognizer;
-pub mod trial;

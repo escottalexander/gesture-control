@@ -106,7 +106,9 @@ impl Landmarker {
             options.base = base_options(&path);
             options.running_mode = 2; // video: uses tracking between frames
             options.num_hands = 2;
-            (options.min_detection, options.min_presence, options.min_tracking) = (0.6, 0.6, 0.6);
+            // Finding a new hand stays strict; keeping hold of one is looser, so a hand crossing
+            // your face, skin on skin, isn't dropped.
+            (options.min_detection, options.min_presence, options.min_tracking) = (0.6, 0.4, 0.4);
             let mut err = ptr::null_mut();
             let status = create(&options, &mut me.handle, &mut err);
             check(status, err, error_free)?;

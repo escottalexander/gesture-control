@@ -1,7 +1,8 @@
 //! The floating panel above every app, and the drawing of your hands and face.
 use crate::engine::Engine;
 use gesture_core::controller::State;
-use gesture_core::poses::{BONES, FACE_LINES, Hand, Point, Scene};
+use gesture_core::demo::Demo;
+use gesture_core::poses::{BONES, Face, Hand, Point, Scene};
 use gpui::{prelude::*, *};
 use objc2_app_kit::{NSView, NSWindowCollectionBehavior};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -14,24 +15,71 @@ pub fn state_color(state: State) -> Hsla {
 }
 
 /// Line drawings, so you can see what is in view. Never a camera picture.
-pub fn drawing(scene: &Scene, color: Hsla) -> impl IntoElement {
+pub fn drawing(scene: &Scene, color: Hsla) -> impl IntoElement { paint(scene_shapes(scene, color)) }
+
+fn scene_shapes(scene: &Scene, color: Hsla) -> Shapes {
     let line = |pts: &[Point], aspect: f32, ids: &[usize]| ids.iter().filter_map(|&i| pts.get(i)).map(|p| (p.0 / aspect, p.1)).collect::<Vec<_>>();
     let hand = |h: &Hand| BONES.iter().map(|(a, b)| line(&h.pts, h.aspect, &[*a, *b])).collect::<Vec<_>>();
     let mut shapes = vec![];
-    if let Some(f) = &scene.face { shapes.push((FACE_LINES.iter().map(|ids| line(&f.pts, f.aspect, ids)).collect(), hsla(0.0, 0.0, 1.0, 0.35), 1.0)) }
+    if let Some(f) = &scene.face { shapes.extend(face_shapes(f, color, |ids| line(&f.pts, f.aspect, ids), 1.0)) }
     if let Some(h) = &scene.other { shapes.push((hand(h), color.opacity(0.6), 2.0)) }
     if let Some(h) = &scene.hand { shapes.push((hand(h), color, 2.0)) }
+    shapes
+}
+
+/// Plays back a recorded try over and over. The part that was kept is bright; the cut parts are dim.
+pub fn replay(clip: std::rc::Rc<Vec<Scene>>, kept: (usize, usize), color: Hsla) -> impl IntoElement {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     canvas(|_, _, _| (), move |b, _, window, _| {
-        let at = |p: &Point| point(b.origin.x + b.size.width * p.0.clamp(0.0, 1.0), b.origin.y + b.size.height * p.1.clamp(0.0, 1.0));
-        for (lines, color, width) in shapes {
-            let mut path = PathBuilder::stroke(px(width));
-            for l in lines.iter().filter(|l: &&Vec<Point>| l.len() > 1) {
-                path.move_to(at(&l[0]));
-                for p in &l[1..] { path.line_to(at(p)) }
-            }
-            if let Ok(p) = path.build() { window.paint_path(p, color) }
-        }
+        if clip.is_empty() { return }
+        let t = START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
+        let i = ((t * 30.0) as usize) % (clip.len() + 15); // a short pause before it repeats
+        let i = i.min(clip.len() - 1);
+        let inside = (kept.0..=kept.1).contains(&i);
+        stroke(window, b, &scene_shapes(&clip[i], if inside { color } else { color.opacity(0.3) }));
+        window.request_animation_frame();
     }).size_full()
+}
+
+pub type Shapes = Vec<(Vec<Vec<Point>>, Hsla, f32)>;
+fn face_shapes(face: &Face, color: Hsla, place: impl Fn(&[usize]) -> Vec<Point>, width: f32) -> Shapes {
+    let (mut calm, mut moving) = (vec![], vec![]);
+    for (ids, active) in face.outlines() { if active { moving.push(place(ids)) } else { calm.push(place(ids)) } }
+    vec![(calm, hsla(0.0, 0.0, 1.0, 0.55), width), (moving, color, width * 2.0)]
+}
+
+/// Draws the lines into the box: coordinates run from 0 to 1 across it.
+pub fn paint(shapes: Shapes) -> impl IntoElement {
+    canvas(|_, _, _| (), move |b, _, window, _| stroke(window, b, &shapes)).size_full()
+}
+fn stroke(window: &mut Window, b: Bounds<Pixels>, shapes: &Shapes) {
+    let at = |p: &Point| point(b.origin.x + b.size.width * p.0.clamp(0.0, 1.0), b.origin.y + b.size.height * p.1.clamp(0.0, 1.0));
+    for (lines, color, width) in shapes {
+        let mut path = PathBuilder::stroke(px(*width));
+        for l in lines.iter().filter(|l: &&Vec<Point>| l.len() > 1) {
+            path.move_to(at(&l[0]));
+            for p in &l[1..] { path.line_to(at(p)) }
+        }
+        if let Ok(p) = path.build() { window.paint_path(p, *color) }
+    }
+}
+
+/// A looping line-drawing of how to do something, in a square, with its sentence underneath.
+pub fn demonstration(make: impl Fn(f32) -> Demo + 'static, color: Hsla, side: f32) -> impl IntoElement {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let caption = make(0.0).caption;
+    div().flex().items_center().gap_3()
+        .child(div().flex_none().w(px(side)).h(px(side)).rounded_md().overflow_hidden().bg(rgb(0x16161c))
+            .child(canvas(|_, _, _| (), move |b, _, window, _| {
+                let t = START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
+                let d = make(t);
+                // A square in the middle of the box, so hands keep their shape.
+                let side = b.size.width.min(b.size.height);
+                let square = Bounds { origin: point(b.origin.x + (b.size.width - side) / 2.0, b.origin.y + (b.size.height - side) / 2.0), size: size(side, side) };
+                stroke(window, square, &vec![(d.faint, hsla(0.0, 0.0, 1.0, 0.35), 1.5), (d.lines, color, 2.0)]);
+                window.request_animation_frame();
+            }).size_full()))
+        .child(div().flex_1().min_w_0().text_sm().child(caption))
 }
 
 /// What is in view, in words.
@@ -100,12 +148,9 @@ impl Render for Hud {
                 div().flex().flex_col().flex_1().min_w_0().gap_1()
                     .child(div().flex().items_center().gap_2()
                         .child(div().flex_none().size(px(11.0)).rounded_full().bg(color))
-                        .child(div().flex_1().min_w_0().truncate().text_size(px(19.0)).font_weight(FontWeight::SEMIBOLD).child(v.title))
-                        .when(engine.ctl.config.practice && matches!(engine.mode, crate::engine::Mode::Normal), |d| d
-                            .child(div().flex_none().px_1p5().rounded_sm().bg(rgba(0xffffff1f)).text_size(px(11.0)).child("Practice"))))
+                        .child(div().flex_1().min_w_0().truncate().text_size(px(19.0)).font_weight(FontWeight::SEMIBOLD).child(v.title)))
                     .children(v.lines.into_iter().map(|(text, on)| div().px_1p5().py_0p5().rounded_md().truncate().text_size(line_size)
                         .when(on, |d| d.bg(color.opacity(0.28)).font_weight(FontWeight::MEDIUM)).child(text)))
-                    .children(v.transcript.map(|t| div().text_size(px(15.0)).line_clamp(4).child(format!("“{t}”"))))
                     .child(div().text_size(px(13.0)).text_color(rgb(0xc7c7d4)).line_clamp(2).child(v.message)),
             );
         // The window is a fixed size and see-through, so the panel can be only as tall as it needs.

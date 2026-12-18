@@ -1,11 +1,10 @@
 //! Runs the app: takes what the camera sees, asks the controller what to do, and does it.
 use async_channel::Sender;
-use gesture_core::config::Config;
+use gesture_core::config::{Config, Gesture};
 use gesture_core::custom::{Custom, Kind, Parts, Recorder};
 use gesture_core::controller::{Controller, Effect, Reply, State, View};
 use gesture_core::poses::Scene;
 use gesture_core::recognizer::Event;
-use gesture_core::trial::{self, IdleTest, Method, Rng, Row, Trial};
 use gesture_mac::actions;
 use gesture_mac::camera::{self, Source, Tracker, Update};
 use gpui::{Context, EventEmitter};
@@ -22,8 +21,6 @@ pub enum Mode {
     Normal,
     /// Recognize gestures for this app's setup, but do nothing.
     TryOut(String),
-    Trial(Trial),
-    Idle(IdleTest),
     /// Recording a gesture of your own.
     Create(Recorder),
 }
@@ -40,9 +37,10 @@ pub struct Engine {
     pub save_error: Option<String>,
     /// The latest gesture, for highlighting its row.
     pub last: Option<(Event, Instant)>,
-    pub results: Vec<Row>,
     /// A gesture just recorded, with notes about it, waiting to be kept or dropped.
-    pub draft: Option<(Custom, Vec<String>)>,
+    pub draft: Option<Draft>,
+    /// The last few seconds, for testing a new gesture.
+    pub recent: std::collections::VecDeque<gesture_core::custom::Snap>,
     last_failure: Option<Instant>,
     start: Instant,
     tracker: Option<Tracker>,
@@ -52,14 +50,36 @@ pub struct Engine {
     to_worker: std::sync::mpsc::Sender<(Effect, String)>,
     front: String,
     replay: Option<PathBuf>,
+    /// Samples being saved for study.
+    capture: Option<Capture>,
+    /// Where the last samples went.
+    pub last_capture: Option<PathBuf>,
 }
+
+/// A gesture just recorded, being looked over before it's kept.
+pub struct Draft {
+    pub recorder: Recorder,
+    pub custom: Custom,
+    pub notes: Vec<String>,
+    /// What it will do, under All apps.
+    pub action: Option<gesture_core::config::Action>,
+    /// How close you are to it right now: 0 far, 1 spot on; it counts past one half.
+    pub meter: f32,
+    pub matches: u32,
+    matching: bool,
+    last_match: f64,
+}
+
+/// What the camera sees, being written to a file.
+pub struct Capture { file: std::io::BufWriter<std::fs::File>, path: PathBuf, began: f64, pub left: f64 }
+/// How long samples are recorded for.
+pub const CAPTURE_SECONDS: f64 = 30.0;
 
 fn support_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("GESTURE_CONTROL_HOME") { return d.into() }
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support/Gesture Control")
 }
 pub fn config_path() -> PathBuf { support_dir().join("config.toml") }
-fn results_path() -> PathBuf { support_dir().join("trials.tsv") }
 
 /// Inside the app bundle, or next to the program when run during development.
 fn resources() -> PathBuf {
@@ -88,8 +108,8 @@ impl Engine {
         };
         let mut me = Engine {
             ctl: Controller::new(config), scene: Scene::default(), mode: Mode::Normal, camera: CameraState::Off, config_error,
-            save_error: None, last: None, results: trial::load(&results_path()), draft: None, last_failure: None, start: Instant::now(), tracker: None,
-            generation: 0, to_ui, to_worker, front: String::new(), replay,
+            save_error: None, last: None, draft: None, recent: Default::default(), last_failure: None, start: Instant::now(), tracker: None,
+            generation: 0, to_ui, to_worker, front: String::new(), replay, capture: None, last_capture: None,
         };
         me.start_camera(cx);
         me
@@ -141,7 +161,12 @@ impl Engine {
                 if self.camera != CameraState::On { self.camera = CameraState::On; cx.emit(Changed) }
                 self.watch_front_app();
                 self.scene = update.scene;
-                self.on_frame(update.at.saturating_duration_since(self.start).as_secs_f64(), cx);
+                let now = update.at.saturating_duration_since(self.start).as_secs_f64();
+                self.recent.push_back(gesture_core::custom::Snap { t: now, scene: self.scene.clone() });
+                while self.recent.front().is_some_and(|s| now - s.t > 4.0) { self.recent.pop_front(); }
+                self.test_draft(now, cx);
+                self.keep_sample(now, cx);
+                self.on_frame(now, cx);
                 cx.notify();
                 return;
             }
@@ -165,46 +190,29 @@ impl Engine {
             if r.done() {
                 let custom = &self.ctl.config.custom;
                 let id = custom.iter().map(|c| c.id).max().unwrap_or(0) + 1;
-                self.draft = r.finish(id, custom);
+                let finished = r.finish(id, custom);
+                let action = self.draft.as_ref().and_then(|d| d.action.clone());
+                if let (Some((c, notes)), Mode::Create(recorder)) = (finished, std::mem::replace(&mut self.mode, Mode::Normal)) {
+                    self.draft = Some(Draft { recorder, custom: c, notes, action, meter: 0.0, matches: 0, matching: false, last_match: 0.0 });
+                }
                 self.set_mode(Mode::Normal, cx);
             }
             return;
         }
-        if let Mode::Trial(t) = &self.mode { self.ctl.rec.scrolling = t.scrolling() }
         for event in self.ctl.rec.update(&self.scene, now) {
             let small = matches!(event, Event::Move(..) | Event::Scroll(_));
             if !matches!(event, Event::Move(..) | Event::End(_)) { self.last = Some((event, Instant::now())) }
             if self.replay.is_some() && !small { eprintln!("replay {now:.1}s: {event:?} in {}", self.front) }
-            let sound = match &mut self.mode {
-                Mode::Normal => {
-                    let effects = self.ctl.on_event(event, now);
-                    self.carry_out(effects);
-                    None
-                }
-                Mode::TryOut(_) | Mode::Create(_) => None,
-                Mode::Trial(t) => t.on_event(event, now),
-                Mode::Idle(t) => {
-                    t.on_event(event);
-                    self.ctl.rec.awake = true; // being turned off by accident is one mistake, not the end of the test
-                    None
-                }
-            };
-            if let Some(s) = sound { actions::play(s) }
+            if matches!(self.mode, Mode::Normal) {
+                let effects = self.ctl.on_event(event, now);
+                self.carry_out(effects);
+            }
             if !small { cx.emit(Changed) }
         }
         if matches!(self.mode, Mode::Normal) {
             let effects = self.ctl.tick(now);
             self.carry_out(effects);
         }
-        let finished = match &mut self.mode {
-            Mode::Trial(t) => {
-                if let Some(s) = t.tick(now) { actions::play(s) }
-                t.done.then(|| std::mem::take(&mut t.rows))
-            }
-            Mode::Idle(t) => t.tick(now).map(|r| vec![r]),
-            _ => None,
-        };
-        if let Some(rows) = finished { self.keep_results(rows, cx) }
     }
 
     fn carry_out(&mut self, effects: Vec<Effect>) {
@@ -228,8 +236,8 @@ impl Engine {
     pub fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         let effects = self.ctl.release_all();
         self.carry_out(effects);
-        let keep = matches!(mode, Mode::TryOut(_) | Mode::Trial(_));
-        (self.ctl.rec.awake, self.ctl.rec.keep_awake) = (keep || matches!(mode, Mode::Idle(_)), keep);
+        let keep = matches!(mode, Mode::TryOut(_));
+        (self.ctl.rec.awake, self.ctl.rec.keep_awake) = (keep, keep);
         self.mode = mode;
         self.last = None;
         self.choose_gestures();
@@ -240,28 +248,84 @@ impl Engine {
     fn choose_gestures(&mut self) {
         match &self.mode {
             Mode::TryOut(bundle) => { let b = bundle.clone(); self.ctl.watch_for(&b, true) }
-            Mode::Trial(_) => { self.ctl.watch_for("", false); self.ctl.rec.customs.clear(); self.ctl.rec.toggles.clear() }
             _ => { let f = self.front.clone(); self.ctl.watch_for(&f, false) }
         }
     }
-    pub fn start_recorder(&mut self, name: &str, parts: Parts, kind: Kind, cx: &mut Context<Self>) {
+    /// `replaces`: recording your own way of doing a built-in gesture.
+    pub fn start_recorder(&mut self, name: &str, parts: Parts, kind: Kind, replaces: Option<Gesture>, cx: &mut Context<Self>) {
         self.draft = None;
-        self.set_mode(Mode::Create(Recorder::new(name, parts, kind)), cx);
+        self.recent.clear();
+        let mut r = Recorder::new(name, parts, kind);
+        r.replaces = replaces;
+        self.set_mode(Mode::Create(r), cx);
     }
     pub fn keep_draft(&mut self, cx: &mut Context<Self>) {
-        if let Some((c, _)) = self.draft.take() { self.edit(cx, |config| config.custom.push(c)) }
+        let Some(d) = self.draft.take() else { return };
+        let (c, action) = (d.custom, d.action);
+        self.edit(cx, |config| {
+            if let Some(old) = c.replaces.and_then(|g| config.version_of(g)).map(|o| o.id) { config.remove_custom(old) }
+            if let Some(a) = action.filter(|_| c.replaces.is_none()) { config.everywhere.insert(Gesture::Custom(c.id), a); }
+            config.custom.push(c);
+        })
     }
-    pub fn start_trial(&mut self, label: &str, method: Method, cx: &mut Context<Self>) {
-        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1);
-        self.set_mode(Mode::Trial(Trial::new(label, &[method], if method == Method::EachGesture { 30 } else { 10 }, Rng(seed))), cx);
+    /// Records one try again, keeping the others.
+    pub fn redo_try(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(d) = self.draft.as_mut() else { return };
+        let mut r = d.recorder.clone();
+        r.redo(i);
+        self.set_mode(Mode::Create(r), cx);
     }
-    fn keep_results(&mut self, rows: Vec<Row>, cx: &mut Context<Self>) {
-        let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        if let Err(e) = trial::save(&rows, &time.to_string(), &results_path()) { self.save_error = Some(format!("Results weren't saved: {e}")) }
-        self.results.extend(rows);
+    /// Shows how close you are to the gesture being looked over, and counts matches.
+    fn test_draft(&mut self, now: f64, cx: &mut Context<Self>) {
+        if !matches!(self.mode, Mode::Normal) { return }
+        let Some(d) = self.draft.as_mut() else { return };
+        let score = d.custom.score(&self.scene, &self.recent);
+        d.meter = score.map_or(0.0, |s| ((2.0 - s) / 2.0).clamp(0.0, 1.0));
+        let on = score.is_some_and(|s| s < 1.0);
+        if on && !d.matching && now - d.last_match > 0.8 {
+            d.last_match = now;
+            d.matches += 1;
+            actions::play(gesture_core::controller::Sound::Sent);
+            cx.emit(Changed);
+        }
+        d.matching = on;
+        cx.notify();
+    }
+    pub fn capturing(&self) -> Option<f64> { self.capture.as_ref().map(|c| c.left) }
+    /// Saves what the camera sees, points only, for the next 30 seconds.
+    pub fn start_capture(&mut self, label: &str, cx: &mut Context<Self>) {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let safe: String = label.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '-' }).collect();
+        let path = support_dir().join("samples").join(format!("{safe}-{stamp}.jsonl"));
+        let file = std::fs::create_dir_all(path.parent().unwrap_or(&path)).and_then(|_| std::fs::File::create(&path));
+        match file {
+            Ok(f) => {
+                self.capture = Some(Capture { file: std::io::BufWriter::new(f), path, began: -1.0, left: CAPTURE_SECONDS });
+                actions::play(gesture_core::controller::Sound::Wake);
+            }
+            Err(e) => self.save_error = Some(format!("Couldn't save samples: {e}")),
+        }
         cx.emit(Changed);
     }
-
+    pub fn stop_capture(&mut self, cx: &mut Context<Self>) {
+        use std::io::Write;
+        let Some(mut c) = self.capture.take() else { return };
+        let _ = c.file.flush();
+        self.last_capture = Some(c.path);
+        actions::play(gesture_core::controller::Sound::Ready);
+        cx.emit(Changed);
+    }
+    fn keep_sample(&mut self, now: f64, cx: &mut Context<Self>) {
+        use std::io::Write;
+        let Some(c) = self.capture.as_mut() else { return };
+        if c.began < 0.0 { c.began = now }
+        let line = gesture_core::capture::Frame::of(now - c.began, &self.scene).line();
+        let failed = writeln!(c.file, "{line}").is_err();
+        let left = CAPTURE_SECONDS - (now - c.began);
+        if (left.ceil() - c.left.ceil()).abs() >= 1.0 { cx.emit(Changed) }
+        c.left = left;
+        if failed || left <= 0.0 { self.stop_capture(cx) }
+    }
     // ---- settings ----
     pub fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Config)) {
         if self.config_error.is_some() { return } // never write over a file we couldn't read
@@ -285,14 +349,12 @@ impl Engine {
     /// What the floating panel shows. Nothing while the camera is off or you're trying gestures out.
     pub fn view(&self) -> Option<View> {
         if let CameraState::Problem(e) = &self.camera {
-            return Some(View { state: State::Asleep, title: "Camera stopped".into(), lines: vec![], transcript: None, message: e.clone() });
+            return Some(View { state: State::Asleep, title: "Camera stopped".into(), lines: vec![], message: e.clone() });
         }
         if self.camera != CameraState::On { return None }
         match &self.mode {
             Mode::Normal => Some(self.ctl.view()),
             Mode::TryOut(_) => None,
-            Mode::Trial(t) => Some(t.view()),
-            Mode::Idle(t) => Some(t.view()),
             Mode::Create(r) => Some(r.view()),
         }
     }

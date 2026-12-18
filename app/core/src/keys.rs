@@ -57,3 +57,33 @@ impl Combo {
         }
     }
 }
+
+/// Mac actions that have a keyboard shortcut out of the box, for the action menu.
+pub const MAC: &[(&str, &str)] = &[
+    ("Next desktop", "ctrl+right"), ("Previous desktop", "ctrl+left"), ("Mission Control", "ctrl+up"),
+    ("This app's windows", "ctrl+down"), ("Show desktop", "f11"), ("Spotlight", "cmd+space"),
+    ("Switch to last app", "cmd+tab"), ("Next window of this app", "cmd+`"), ("Full screen", "ctrl+cmd+f"),
+    ("Minimize window", "cmd+m"), ("Hide app", "cmd+h"), ("Close window", "cmd+w"), ("Quit app", "cmd+q"),
+    ("Screenshot of an area", "cmd+shift+4"), ("Screenshot tools", "cmd+shift+5"), ("Lock screen", "ctrl+cmd+q"),
+    ("Emoji and symbols", "ctrl+cmd+space"),
+];
+
+/// The Mac action a shortcut stands for, if it's one of those.
+pub fn mac_name(combo: &str) -> Option<&'static str> {
+    let c = parse(combo).ok()?;
+    MAC.iter().find(|(_, k)| parse(k).is_ok_and(|m| m == c)).map(|(n, _)| *n)
+}
+
+impl Combo {
+    /// Arrows, function and page keys only reach macOS's own shortcuts (switching desktops and
+    /// the like) when marked as such, as a real keyboard does.
+    pub fn special_flags(&self) -> u64 {
+        const FN: u64 = 1 << 23;
+        const KEYPAD: u64 = 1 << 21;
+        match self.code {
+            123..=126 => FN | KEYPAD,
+            96..=122 => FN,
+            _ => 0,
+        }
+    }
+}

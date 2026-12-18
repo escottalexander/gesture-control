@@ -62,6 +62,14 @@ impl Hand {
     }
 
     /// Palm base points barely move when the fingers bend, unlike the fingertips.
+    /// Fingers pointing up and the palm facing the camera, not tilted over or turned edge-on.
+    pub fn upright_and_flat(&self) -> bool {
+        let (w, k) = (self.pts[WRIST], self.pts[MIDDLE_MCP]);
+        let length = dist(w, k).max(1e-6);
+        let width = dist(self.pts[INDEX_MCP], self.pts[PINKY_MCP]);
+        let lean = (k.0 - w.0).abs().atan2(w.1 - k.1).to_degrees(); // 0 when pointing straight up
+        width / length >= 0.42 && lean <= 35.0
+    }
     pub fn center(&self) -> Point {
         let ids = [WRIST, INDEX_MCP, MIDDLE_MCP, PINKY_MCP];
         let sum = ids.iter().fold((0.0, 0.0), |s, &i| (s.0 + self.pts[i].0, s.1 + self.pts[i].1));
@@ -118,12 +126,30 @@ const NOSE: usize = 1;
 const CHEEKS: (usize, usize) = (234, 454);
 const EYES: (usize, usize) = (33, 263);
 /// Points around the edge of the face, the eyes and the mouth, for drawing.
-pub const FACE_LINES: [&[usize]; 4] = [
-    &[10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150,
-      136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109, 10],
-    &[33, 160, 158, 133, 153, 144, 33], &[362, 385, 387, 263, 373, 380, 362],
-    &[61, 39, 0, 269, 291, 405, 17, 181, 61],
+const OVAL: &[usize] = &[10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150,
+    136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109, 10];
+// "Right" and "left" are yours, as MediaPipe's expressions name them.
+const RIGHT_BROW: &[usize] = &[46, 53, 52, 65, 55, 107, 66, 105, 63, 70, 46];
+const LEFT_BROW: &[usize] = &[276, 283, 282, 295, 285, 336, 296, 334, 293, 300, 276];
+const RIGHT_EYE: &[usize] = &[33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7, 33];
+const LEFT_EYE: &[usize] = &[263, 466, 388, 387, 386, 385, 384, 398, 362, 382, 381, 380, 374, 373, 390, 249, 263];
+const RIGHT_IRIS: &[usize] = &[469, 470, 471, 472, 469];
+const LEFT_IRIS: &[usize] = &[474, 475, 476, 477, 474];
+const NOSE_LINE: &[usize] = &[168, 6, 197, 195, 5, 4, 2];
+const NOSTRILS: &[usize] = &[98, 97, 2, 326, 327];
+const OUTER_LIPS: &[usize] = &[61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146, 61];
+const INNER_LIPS: &[usize] = &[78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308, 324, 318, 402, 317, 14, 87, 178, 88, 95, 78];
+/// Outlines of the face and its features, for drawing.
+pub const FACE_LINES: [&[usize]; 11] = [OVAL, RIGHT_BROW, LEFT_BROW, RIGHT_EYE, LEFT_EYE, RIGHT_IRIS, LEFT_IRIS, NOSE_LINE, NOSTRILS, OUTER_LIPS, INNER_LIPS];
+/// MediaPipe's expressions, by number, that move each outline.
+const MOVES: [(&[usize], &[usize]); 9] = [
+    (RIGHT_BROW, &[2, 3, 5]), (LEFT_BROW, &[1, 3, 4]),
+    (RIGHT_EYE, &[10, 20, 22]), (LEFT_EYE, &[9, 19, 21]),
+    (OUTER_LIPS, &[25, 30, 31, 32, 33, 38, 39, 44, 45]), (INNER_LIPS, &[25, 32, 38, 44, 45]),
+    (NOSE_LINE, &[50, 51]), (NOSTRILS, &[50, 51]), (OVAL, &[6, 23, 24, 26]),
 ];
+/// An expression this strong counts as showing.
+const SHOWING: f32 = 0.45;
 
 impl Face {
     pub fn new(landmarks: &[Point], expressions: Vec<f32>, aspect: f32) -> Option<Face> {
@@ -133,6 +159,12 @@ impl Face {
         (height > 0.01).then_some(Face { pts, expressions, aspect, height })
     }
     pub fn nose(&self) -> Point { self.pts[NOSE] }
+    /// Each outline, and whether an expression is moving it, so a raised eyebrow or a smile stands out.
+    pub fn outlines(&self) -> Vec<(&'static [usize], bool)> {
+        let strong = |ids: &[usize]| ids.iter().any(|&i| self.expressions.get(i).is_some_and(|v| *v > SHOWING));
+        FACE_LINES.iter().filter(|l| l.iter().all(|&i| i < self.pts.len()))
+            .map(|&l| (l, MOVES.iter().any(|(m, ids)| *m == l && strong(ids)))).collect()
+    }
     pub fn chin(&self) -> Point { self.pts[CHIN] }
     /// How far the head is turned: 0 is straight at the camera, around 1 is sideways.
     pub fn turn(&self) -> f32 {

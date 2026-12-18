@@ -39,6 +39,9 @@ pub struct Custom {
     pub rest: Vec<f32>,
     /// The average hand shape during a movement.
     pub shape: Vec<f32>,
+    /// Your way of doing a built-in gesture, which it then stands for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<crate::config::Gesture>,
 }
 
 /// Points along a movement's path.
@@ -114,11 +117,15 @@ fn places(snaps: &[&Snap], parts: Parts) -> Vec<(f64, Vec<f32>)> {
     let size = median(snaps.iter().filter_map(|s| s.scene.hand.as_ref().map(|h| h.scale)).collect()).max(1e-3);
     snaps.iter().filter_map(|s| Some((s.t, place(&s.scene, parts, size)?))).collect()
 }
+/// The hand often vanishes for a moment, crossing your face especially. Gaps this long are filled
+/// in along a straight line; at the very start or end, a little less.
+const MISSING: f64 = 0.6;
+const MISSING_END: f64 = 0.3;
 /// Evenly spaced points along the way, centred on their average. `None` if too much is missing.
 fn resample(p: &[(f64, Vec<f32>)], from: f64, to: f64) -> Option<Vec<f32>> {
     let d = p.first()?.1.len();
-    if p.len() < 5 || p[0].0 > from + 0.15 || p.last()?.0 < to - 0.15 { return None }
-    if p.windows(2).any(|w| w[1].0 - w[0].0 > 0.25) { return None }
+    if p.len() < 5 || p[0].0 > from + MISSING_END || p.last()?.0 < to - MISSING_END { return None }
+    if p.windows(2).any(|w| w[1].0 - w[0].0 > MISSING) { return None }
     let mut out = Vec::with_capacity(STEPS * d);
     let mut i = 0;
     for k in 0..STEPS {
@@ -152,7 +159,8 @@ impl Custom {
         if self.kind != Kind::Hold { return None }
         let now = features(s, self.parts)?;
         if self.parts != Parts::Face {
-            return self.samples.iter().map(|x| pose_distance(self.parts, &now, x)).min_by(f32::total_cmp).map(|d| d / self.limit);
+            let d = self.samples.iter().map(|x| pose_distance(self.parts, &now, x)).min_by(f32::total_cmp)?;
+            return Some(d / self.limit);
         }
         // Every part of the face that clearly moved in the examples must be most of the way there.
         let goal = medians(&self.samples);
@@ -174,41 +182,70 @@ impl Custom {
             let window: Vec<&Snap> = snaps.iter().filter(|s| s.t >= from - 0.02).collect();
             let path = resample(&places(&window, self.parts), from, now)?;
             if !self.shape.is_empty() && pose_distance(Parts::OneHand, &average_shape(&window), &self.shape) > 0.4 { return None }
-            self.samples.iter().filter(|s| (0.6..1.7).contains(&(extent(&path) / extent(s).max(1e-4))))
-                .map(|s| path_distance(&path, s) / self.limit).min_by(f32::total_cmp)
+            let d = self.samples.iter().filter(|s| (0.6..1.7).contains(&(extent(&path) / extent(s).max(1e-4))))
+                .map(|s| path_distance(&path, s)).min_by(f32::total_cmp)?;
+            Some(d / self.limit)
         }).min_by(f32::total_cmp)
+    }
+
+    /// How close the present is, whichever kind it is: under 1 counts.
+    pub fn score(&self, scene: &Scene, recent: &VecDeque<Snap>) -> Option<f32> {
+        match self.kind { Kind::Hold => self.pose_score(scene), Kind::Move => self.move_score(recent) }
     }
 }
 
 // ---- recording ----
-pub const TRIES: usize = 5;
+pub const TRIES: usize = 3;
+
+/// One go at the gesture: what was seen, and what was kept of it.
+#[derive(Clone, Debug)]
+pub struct Try {
+    sample: Vec<f32>,
+    duration: f64,
+    shape: Option<Vec<f32>>,
+    pose: Option<Pose>,
+    /// Everything seen during the try, for replaying it.
+    pub clip: Vec<Scene>,
+    /// The frames of `clip` that make up the gesture; the still parts before and after are cut.
+    pub kept: (usize, usize),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Phase { Rest, Ready, Capture, Done }
 
-/// Walks you through doing a gesture five times.
+/// Walks you through doing a gesture a few times.
+#[derive(Clone)]
 pub struct Recorder {
     name: String,
     parts: Parts,
     kind: Kind,
     phase: Phase,
     until: Option<f64>,
+    /// Seconds until the next step, for the countdown.
+    left: f64,
+    ticks: u8,
     snaps: Vec<Snap>,
-    samples: Vec<Vec<f32>>,
-    durations: Vec<f64>,
-    shapes: Vec<Vec<f32>>,
-    poses: Vec<Pose>,
+    tries: Vec<Try>,
     rest: Vec<f32>,
     message: String,
+    pub replaces: Option<crate::config::Gesture>,
 }
 
 impl Recorder {
     pub fn new(name: &str, parts: Parts, kind: Kind) -> Recorder {
-        Recorder { name: name.into(), parts, kind, phase: Phase::Rest, until: None, snaps: vec![], samples: vec![], durations: vec![],
-                   shapes: vec![], poses: vec![], rest: vec![], message: "Look at the screen and relax".into() }
+        Recorder { name: name.into(), parts, kind, phase: Phase::Rest, until: None, left: 0.0, ticks: 0, snaps: vec![], tries: vec![],
+                   rest: vec![], message: "Look at the screen and relax".into(), replaces: None }
     }
     pub fn done(&self) -> bool { self.phase == Phase::Done }
-    pub fn count(&self) -> usize { self.samples.len() }
+    pub fn count(&self) -> usize { self.tries.len() }
+    pub fn tries(&self) -> &[Try] { &self.tries }
+    pub fn name(&self) -> &str { &self.name }
+    /// Throws away one try and records another in its place.
+    pub fn redo(&mut self, i: usize) {
+        if i < self.tries.len() { self.tries.remove(i); }
+        (self.phase, self.until, self.ticks) = (Phase::Ready, None, 0);
+        self.message = "Once more".into();
+    }
 
     pub fn update(&mut self, scene: &Scene, now: f64) -> Option<Sound> {
         let length = match (self.phase, self.kind) {
@@ -219,9 +256,15 @@ impl Recorder {
             (Phase::Capture, Kind::Move) => 2.5,
         };
         let until = *self.until.get_or_insert(now + length);
+        self.left = until - now;
         if matches!(self.phase, Phase::Rest | Phase::Capture) { self.snaps.push(Snap { t: now, scene: scene.clone() }) }
+        // A tick each second of the countdown, so you needn't watch the screen.
+        if self.phase == Phase::Ready && self.left < length - 0.6 * (self.ticks + 1) as f64 && self.ticks < 2 {
+            self.ticks += 1;
+            return Some(Sound::Select);
+        }
         if now < until { return None }
-        self.until = None;
+        (self.until, self.ticks) = (None, 0);
         let snaps = std::mem::take(&mut self.snaps);
         match self.phase {
             Phase::Rest => {
@@ -237,9 +280,9 @@ impl Recorder {
             Phase::Ready => { self.phase = Phase::Capture; Some(Sound::Wake) }
             Phase::Capture => {
                 let result = match self.kind { Kind::Hold => self.take_pose(&snaps), Kind::Move => self.take_move(&snaps) };
-                self.phase = if self.samples.len() >= TRIES { Phase::Done } else { Phase::Ready };
+                self.phase = if self.tries.len() >= TRIES { Phase::Done } else { Phase::Ready };
                 match result {
-                    Ok(()) => { self.message = format!("{} of {TRIES} done", self.samples.len()); Some(Sound::Sent) }
+                    Ok(()) => { self.message = format!("{} of {TRIES} done", self.tries.len()); Some(Sound::Sent) }
                     Err(e) => { self.message = format!("{e}. Try that one again"); Some(Sound::Error) }
                 }
             }
@@ -256,15 +299,17 @@ impl Recorder {
             if most < FACE_CHANGE { return Err("Your face barely changed. Make it bigger".into()) }
         }
         let poses: Vec<Pose> = snaps.iter().filter_map(|s| s.scene.hand.as_ref().map(|h| h.pose)).collect();
-        self.poses.extend(poses.iter().find(|p| poses.iter().filter(|q| q == p).count() * 2 > poses.len()));
-        self.samples.push(sample);
+        let pose = poses.iter().find(|p| poses.iter().filter(|q| q == p).count() * 2 > poses.len()).copied();
+        let clip: Vec<Scene> = snaps.iter().map(|s| s.scene.clone()).collect();
+        let kept = (0, clip.len().saturating_sub(1));
+        self.tries.push(Try { sample, duration: 0.0, shape: None, pose, clip, kept });
         Ok(())
     }
 
     fn take_move(&mut self, snaps: &[Snap]) -> Result<(), String> {
         let all: Vec<&Snap> = snaps.iter().collect();
         let p = places(&all, self.parts);
-        if p.len() * 10 < snaps.len() * 7 { return Err(format!("I lost sight of {}", self.parts.need())) }
+        if p.len() * 2 < snaps.len() { return Err(format!("I lost sight of {} too often", self.parts.need())) }
         let away = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum::<f32>().sqrt();
         // Cut off the still parts before and after.
         let far = p.iter().map(|x| away(&x.1, &p[0].1)).fold(0.0, f32::max);
@@ -273,14 +318,16 @@ impl Recorder {
         let last = p.iter().rposition(|x| away(&x.1, end) > 0.12 * far).map_or(0, |i| (i + 1).min(p.len() - 1));
         if last <= first || p[last].0 - p[first].0 < 0.25 { return Err("I didn't see a movement".into()) }
         let (from, to) = (p[first].0, p[last].0);
-        let path = resample(&p[first..=last], from, to).ok_or("I lost track partway")?;
+        let path = resample(&p[first..=last], from, to).ok_or("I lost track partway, for over half a second")?;
         if extent(&path) < smallest(self.parts) { return Err("That was too small to tell from fidgeting".into()) }
-        if self.parts != Parts::Face {
+        let shape = (self.parts != Parts::Face).then(|| {
             let inside: Vec<&Snap> = snaps.iter().filter(|s| s.t >= from && s.t <= to).collect();
-            self.shapes.push(average_shape(&inside));
-        }
-        self.durations.push(to - from);
-        self.samples.push(path);
+            average_shape(&inside)
+        });
+        let clip: Vec<Scene> = snaps.iter().map(|s| s.scene.clone()).collect();
+        let index = |t: f64| snaps.iter().position(|s| s.t >= t).unwrap_or(snaps.len().saturating_sub(1));
+        let kept = (index(from), index(to));
+        self.tries.push(Try { sample: path, duration: to - from, shape, pose: None, clip, kept });
         Ok(())
     }
 
@@ -288,32 +335,37 @@ impl Recorder {
     pub fn finish(&self, id: u32, others: &[Custom]) -> Option<(Custom, Vec<String>)> {
         if !self.done() { return None }
         let mut notes = vec![];
+        let samples: Vec<Vec<f32>> = self.tries.iter().map(|t| t.sample.clone()).collect();
+        let shapes: Vec<Vec<f32>> = self.tries.iter().filter_map(|t| t.shape.clone()).collect();
+        let poses: Vec<Pose> = self.tries.iter().filter_map(|t| t.pose).collect();
         let gap = |a: &[f32], b: &[f32]| match self.kind { Kind::Hold => pose_distance(self.parts, a, b), Kind::Move => path_distance(a, b) };
         let (low, high) = match (self.kind, self.parts) { (Kind::Move, _) => (0.28, 0.42), _ => (0.17, 0.28) };
         let limit = if self.kind == Kind::Hold && self.parts == Parts::Face { 0.45 } else {
             // How far each try is from the nearest other one.
-            let spread = self.samples.iter().enumerate().map(|(i, a)| self.samples.iter().enumerate().filter(|(j, _)| *j != i)
+            let spread = samples.iter().enumerate().map(|(i, a)| samples.iter().enumerate().filter(|(j, _)| *j != i)
                 .map(|(_, b)| gap(a, b)).fold(f32::MAX, f32::min)).fold(0.0, f32::max);
-            if spread > high { notes.push("Your five tries were quite different from each other, so it may be missed sometimes.".into()) }
+            if spread > high { notes.push("Your tries were quite different from each other, so it may be missed sometimes. Redo the odd one out.".into()) }
             (1.5 * spread).clamp(low, high)
         };
-        let mut seconds = self.durations.clone();
+        let mut seconds: Vec<f64> = self.tries.iter().map(|t| t.duration).collect();
         seconds.sort_by(f64::total_cmp);
         let round = |v: &[f32]| v.iter().map(|x| (x * 1000.0).round() / 1000.0).collect::<Vec<f32>>();
         let c = Custom {
             id, name: self.name.clone(), parts: self.parts, kind: self.kind, seconds: seconds.get(seconds.len() / 2).copied().unwrap_or(0.0),
-            limit, samples: self.samples.iter().map(|s| round(s)).collect(),
-            rest: if self.parts == Parts::Face { round(&self.rest) } else { vec![] }, shape: round(&medians(&self.shapes)),
+            limit, samples: samples.iter().map(|s| round(s)).collect(),
+            rest: if self.parts == Parts::Face { round(&self.rest) } else { vec![] }, shape: round(&medians(&shapes)),
+            replaces: self.replaces,
         };
-        if let Some(p) = self.poses.iter().find(|p| **p != Pose::None && self.poses.iter().filter(|q| q == p).count() * 2 > TRIES)
-            && self.parts != Parts::Face {
+        if let Some(p) = poses.iter().find(|p| **p != Pose::None && poses.iter().filter(|q| q == p).count() * 2 > TRIES)
+            && self.parts != Parts::Face && self.replaces.is_none_or(|g| g.name() != p.label()) {
             notes.push(format!("This looks like \"{}\". Where both are set, yours is used.", p.label()));
         }
         if self.kind == Kind::Move && self.parts != Parts::Face && c.shape.len() == 42 {
             let open = [8, 12, 16, 20].iter().all(|&i| c.shape[2 * i].hypot(c.shape[2 * i + 1]) > 0.8);
-            if open { notes.push("An open hand can also set off swipes. One finger or a fist would be safer.".into()) }
+            if open && self.replaces.is_none_or(|g| !g.is_swipe()) { notes.push("An open hand can also set off swipes. One finger or a fist would be safer.".into()) }
         }
-        for o in others.iter().filter(|o| o.parts == self.parts && o.kind == self.kind) {
+        for o in others.iter().filter(|o| o.parts == self.parts && o.kind == self.kind 
+            && !(self.replaces.is_some() && o.replaces == self.replaces)) {
             let close = match (self.kind, self.parts) {
                 (Kind::Hold, Parts::Face) => {
                     let way = |c: &Custom| { let g = medians(&c.samples); g.iter().zip(&c.rest).map(|(a, b)| a - b).collect::<Vec<f32>>() };
@@ -331,13 +383,12 @@ impl Recorder {
     pub fn view(&self) -> View {
         let (state, title) = match (self.phase, self.kind) {
             (Phase::Rest, _) => (State::Asleep, "Relax"),
-            (Phase::Ready, Kind::Hold) => (State::Busy, "Get ready to hold it"),
-            (Phase::Ready, Kind::Move) => (State::Busy, "Get ready"),
+            (Phase::Ready, _) => (State::Busy, ["Get ready: 3", "Get ready: 2", "Get ready: 1"][(self.ticks as usize).min(2)]),
             (Phase::Capture, Kind::Hold) => (State::Recording, "Hold it"),
             (Phase::Capture, Kind::Move) => (State::Recording, "Do it now"),
             (Phase::Done, _) => (State::Awake, "Finished"),
         };
-        View { state, title: title.into(), lines: vec![], transcript: None,
+        View { state, title: title.into(), lines: vec![],
                message: if self.phase == Phase::Done { "Give it a look in the settings window".into() } else { self.message.clone() } }
     }
 }

@@ -6,16 +6,16 @@ use std::{collections::BTreeMap, fmt, path::Path, str::FromStr};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Gesture {
-    SwipeLeft, SwipeRight, SwipeUp, SwipeDown, One, Two, Three, Four, ThumbsUp, ThumbsDown, Chin, BothPalms,
+    SwipeLeft, SwipeRight, SwipeUp, SwipeDown, One, Two, ThumbsUp, ThumbsDown, Chin, BothPalms,
     /// One you made, by its number.
     Custom(u32),
 }
 
 impl Gesture {
-    pub const ALL: [Gesture; 12] = [
+    pub const ALL: [Gesture; 10] = [
         Gesture::Chin,
         Gesture::SwipeLeft, Gesture::SwipeRight, Gesture::SwipeUp, Gesture::SwipeDown,
-        Gesture::One, Gesture::Two, Gesture::Three, Gesture::Four, Gesture::ThumbsUp,
+        Gesture::One, Gesture::Two, Gesture::ThumbsUp,
         Gesture::ThumbsDown, Gesture::BothPalms,
     ];
     /// What the settings file calls it.
@@ -26,7 +26,6 @@ impl Gesture {
             Gesture::SwipeLeft => "swipe left", Gesture::SwipeRight => "swipe right",
             Gesture::SwipeUp => "swipe up", Gesture::SwipeDown => "swipe down",
             Gesture::One => "one finger", Gesture::Two => "two fingers",
-            Gesture::Three => "three fingers", Gesture::Four => "four fingers",
             Gesture::ThumbsUp => "thumbs up",
         }.into()
     }
@@ -39,7 +38,7 @@ impl Gesture {
     }
     /// Scrolling needs a pose you can hold while moving.
     pub fn can_scroll(self) -> bool {
-        matches!(self, Gesture::One | Gesture::Two | Gesture::Three | Gesture::Four)
+        matches!(self, Gesture::One | Gesture::Two)
     }
 }
 
@@ -50,7 +49,7 @@ pub enum Action {
     Keys(String),
     Type(String),
     Scroll,
-    /// Send the waiting transcript, or press Return if there isn't one.
+    /// Press Return, to send what Hex pasted.
     Confirm,
     OpenApp(String),
     OpenUrl(String),
@@ -64,16 +63,16 @@ pub enum Action {
     ToggleRecord,
     /// Show what every gesture does.
     Help,
-    /// Keep a shortcut pressed for as long as the gesture is held.
-    HoldKeys(String),
-    /// Press a shortcut again and again for as long as the gesture is held.
-    RepeatKeys(String),
+    Click,
+    DoubleClick,
+    /// Stop watching for gestures until the turn-on gesture.
+    TurnOff,
     Steps(Vec<Action>),
 }
 
 impl Action {
     /// Only makes sense for something you can keep doing, so not for swipes or movements.
-    pub fn needs_holding(&self) -> bool { matches!(self, Action::Record | Action::HoldKeys(_) | Action::RepeatKeys(_)) }
+    pub fn needs_holding(&self) -> bool { matches!(self, Action::Record) }
     fn is_single(&self) -> bool { self.needs_holding() || matches!(self, Action::Scroll | Action::ToggleRecord | Action::Help) }
     /// The editor's one-line form for several steps: "keys cmd+k; type general; keys return".
     pub fn parse_steps(text: &str) -> Result<Action, String> {
@@ -104,8 +103,9 @@ impl fmt::Display for Action {
             Action::Record => write!(f, "record"),
             Action::ToggleRecord => write!(f, "toggle recording"),
             Action::Help => write!(f, "show gestures"),
-            Action::HoldKeys(k) => write!(f, "hold {k}"),
-            Action::RepeatKeys(k) => write!(f, "repeat {k}"),
+            Action::Click => write!(f, "click"),
+            Action::DoubleClick => write!(f, "double click"),
+            Action::TurnOff => write!(f, "turn off"),
             Action::Steps(s) => write!(f, "{}", s.iter().map(|a| a.to_string()).collect::<Vec<_>>().join("; ")),
         }
     }
@@ -130,8 +130,11 @@ impl FromStr for Action {
             ("record", "") => Action::Record,
             ("toggle", "recording") => Action::ToggleRecord,
             ("show", "gestures") => Action::Help,
-            ("hold", _) => Action::HoldKeys(keys::parse(&need("a shortcut")?)?.text()),
-            ("repeat", _) => Action::RepeatKeys(keys::parse(&need("a shortcut")?)?.text()),
+            ("click", "") => Action::Click,
+            ("double", "click") => Action::DoubleClick,
+            ("turn", "off") => Action::TurnOff,
+            // Holding a shortcut down or repeating it are gone: older files press it once.
+            ("hold" | "repeat", _) => Action::Keys(keys::parse(&need("a shortcut")?)?.text()),
             ("keys", _) => Action::Keys(keys::parse(&need("a shortcut")?)?.text()),
             ("type", _) => Action::Type(need("text")?),
             ("open", _) => Action::OpenApp(need("an app")?),
@@ -178,16 +181,30 @@ impl<'de> Deserialize<'de> for Gesture {
 
 pub type Gestures = BTreeMap<Gesture, Action>;
 
-/// The finger you flick to click while pinching.
+/// How you click while holding the cursor: touch your little finger to the pinch, or flick a finger.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum ClickFinger { Off, Middle, Ring, Little }
+pub enum ClickFinger { Off, Touch, Middle, Ring, Little }
 impl ClickFinger {
-    pub const ALL: [ClickFinger; 4] = [ClickFinger::Middle, ClickFinger::Ring, ClickFinger::Little, ClickFinger::Off];
+    pub const ALL: [ClickFinger; 5] = [ClickFinger::Touch, ClickFinger::Middle, ClickFinger::Ring, ClickFinger::Little, ClickFinger::Off];
     pub fn name(self) -> &'static str {
-        match self { ClickFinger::Off => "Off", ClickFinger::Middle => "Middle", ClickFinger::Ring => "Ring", ClickFinger::Little => "Little" }
+        match self { ClickFinger::Off => "Off", ClickFinger::Touch => "Touch pinky", ClickFinger::Middle => "Flick middle",
+                     ClickFinger::Ring => "Flick ring", ClickFinger::Little => "Flick pinky" }
+    }
+    /// What to do, for the cheat sheet.
+    pub fn how(self) -> Option<&'static str> {
+        match self { ClickFinger::Off => None, ClickFinger::Touch => Some("Pinching, touch your pinky to the pinch: click"),
+                     ClickFinger::Middle => Some("Pinching, flick middle finger: click"), ClickFinger::Ring => Some("Pinching, flick ring finger: click"),
+                     ClickFinger::Little => Some("Pinching, flick pinky: click") }
     }
 }
+
+/// Two gestures one after the other.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Combo { pub first: Gesture, pub then: Gesture, pub action: Action }
+
+/// How long the second gesture of a combo may take to follow the first.
+pub const COMBO_WITHIN: f64 = 1.5;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AppProfile {
@@ -195,6 +212,71 @@ pub struct AppProfile {
     pub bundle_id: String,
     #[serde(default)]
     pub gestures: Gestures,
+    /// While the other hand holds the modifier pose.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub modified: Gestures,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub combos: Vec<Combo>,
+}
+
+/// Changes to one gesture.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tweak {
+    /// Never recognized.
+    #[serde(skip_serializing_if = "is_false")]
+    pub off: bool,
+    /// Seconds to hold it, instead of the shared setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hold: Option<f64>,
+    /// Swipes: how far, in palm lengths.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distance: Option<f32>,
+    /// Your own gestures: below 1 is stricter, above 1 more forgiving.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leeway: Option<f32>,
+    /// Built-in gestures you recorded your own version of: only yours counts.
+    #[serde(skip_serializing_if = "is_false")]
+    pub only_mine: bool,
+}
+fn is_false(b: &bool) -> bool { !*b }
+
+/// The hand pose that changes what the other hand's gestures do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Modifier { Off, Fist, Palm, OneFinger }
+impl Modifier {
+    pub const ALL: [Modifier; 4] = [Modifier::Fist, Modifier::Palm, Modifier::OneFinger, Modifier::Off];
+    pub fn name(self) -> &'static str {
+        match self { Modifier::Off => "Off", Modifier::Fist => "Fist", Modifier::Palm => "Open palm", Modifier::OneFinger => "One finger" }
+    }
+}
+
+/// The gestures that run everything else.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Controls {
+    /// `None` is an open palm held still.
+    pub turn_on: Option<Gesture>,
+    /// An open palm curled into a fist turns gestures off.
+    pub curl_off: bool,
+    /// The hand shape that moves the cursor. `None` is a pinch.
+    pub cursor: Option<Gesture>,
+    /// The cursor shape with both hands drags or zooms.
+    pub two_hands: bool,
+    /// Touching the middle finger to the pinch right clicks.
+    pub right_click: bool,
+    pub modifier: Modifier,
+    /// Uses your face to cancel out the bounce of walking.
+    pub steady_walk: bool,
+    /// 0 follows every movement, 1 is the steadiest.
+    pub steadiness: f32,
+}
+impl Default for Controls {
+    fn default() -> Self {
+        Controls { turn_on: None, curl_off: true, cursor: None, two_hands: true, right_click: true, modifier: Modifier::Fist,
+                   steady_walk: true, steadiness: 0.5 }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -237,8 +319,6 @@ pub struct Config {
     /// Goes up when new gestures get a built-in action, so an older file gains them once.
     #[serde(default = "no_version")]
     pub version: u32,
-    /// Practice mode shows what would be sent, run or submitted without doing it.
-    pub practice: bool,
     /// Camera name, or empty for the Mac's default.
     pub camera: String,
     /// Ghostex session refs that always come first, so finger numbers stay put.
@@ -246,21 +326,31 @@ pub struct Config {
     pub hex_path: String,
     /// Ignore gestures while your head is turned away.
     pub pause_when_away: bool,
-    /// Jump to the nearest button or text box when you let go of the cursor.
-    pub snap: bool,
     pub click_finger: ClickFinger,
+    pub controls: Controls,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tweaks: BTreeMap<Gesture, Tweak>,
     pub timing: Timing,
     pub motion: Motion,
     /// Used in any app that doesn't set the gesture itself.
     pub everywhere: Gestures,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub everywhere_modified: Gestures,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub combos: Vec<Combo>,
     pub apps: Vec<AppProfile>,
     /// Gestures you made. Kept in their own file, because the recordings are long.
     #[serde(skip)]
     pub custom: Vec<Custom>,
 }
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 fn no_version() -> u32 { 0 }
+/// With a fist in the other hand, swipes move between desktops and windows, everywhere.
+fn mac_moves() -> Gestures {
+    gestures(&[(Gesture::SwipeLeft, "keys ctrl+left"), (Gesture::SwipeRight, "keys ctrl+right"),
+               (Gesture::SwipeUp, "keys ctrl+up"), (Gesture::SwipeDown, "keys ctrl+down")])
+}
 fn newer_gestures() -> Gestures {
     gestures(&[(Gesture::Chin, "record"), (Gesture::ThumbsDown, "keys cmd+z"), (Gesture::BothPalms, "show gestures")])
 }
@@ -275,10 +365,10 @@ fn gestures(list: &[(Gesture, &str)]) -> Gestures {
 pub fn preset(bundle_id: &str) -> Option<AppProfile> {
     use Gesture::*;
     let browser = [(SwipeLeft, "keys ctrl+shift+tab"), (SwipeRight, "keys ctrl+tab"),
-                   (One, "keys cmd+l"), (Two, "scroll"), (Three, "keys cmd+[")];
+                   (One, "keys cmd+l"), (Two, "scroll")];
     let (name, list): (&str, &[(Gesture, &str)]) = match bundle_id {
         GHOSTEX => ("Ghostex", &[(SwipeLeft, "previous session"), (SwipeRight, "next session"), (One, "session 1"),
-                                 (Two, "session 2"), (Three, "session 3"), (Four, "session 4")]),
+                                 (Two, "session 2")]),
         "com.brave.Browser" | "com.brave.browser" => ("Brave", &browser),
         "com.google.Chrome" => ("Chrome", &browser),
         "com.apple.Safari" => ("Safari", &browser),
@@ -286,7 +376,7 @@ pub fn preset(bundle_id: &str) -> Option<AppProfile> {
                                                    (One, "keys cmd+k"), (Two, "scroll")]),
         _ => return None,
     };
-    Some(AppProfile { name: name.into(), bundle_id: bundle_id.into(), gestures: gestures(list) })
+    Some(AppProfile { name: name.into(), bundle_id: bundle_id.into(), gestures: gestures(list), modified: Gestures::new(), combos: vec![] })
 }
 
 impl Default for Config {
@@ -296,15 +386,17 @@ impl Default for Config {
         everywhere.extend(newer_gestures());
         Config {
             version: VERSION,
-            practice: true,
             camera: String::new(),
             pinned_sessions: vec![],
             hex_path: "/Applications/Hex.app/Contents/MacOS/hex".into(),
             timing: Timing::default(),
             motion: Motion::default(),
             pause_when_away: true,
-            snap: true,
-            click_finger: ClickFinger::Ring,
+            click_finger: ClickFinger::Touch,
+            controls: Controls::default(),
+            tweaks: BTreeMap::new(),
+            everywhere_modified: mac_moves(),
+            combos: vec![],
             everywhere,
             custom: vec![],
             apps: [GHOSTEX, "com.brave.Browser", "com.tinyspeck.slackmacgap"].into_iter().filter_map(preset).collect(),
@@ -318,14 +410,30 @@ impl Config {
     }
     /// What a gesture does with this app in front. An app's own setting wins, even if it is "nothing".
     pub fn action(&self, bundle_id: &str, gesture: Gesture) -> Option<&Action> {
+        if self.is_control(gesture) { return None }
         self.app(bundle_id).and_then(|a| a.gestures.get(&gesture))
             .or_else(|| self.everywhere.get(&gesture))
             .filter(|a| **a != Action::Nothing)
     }
+    /// With the modifier held. Falls back to nothing, not to the plain gesture, so nothing fires by surprise.
+    pub fn modified_action(&self, bundle_id: &str, gesture: Gesture) -> Option<&Action> {
+        if self.is_control(gesture) { return None }
+        self.app(bundle_id).and_then(|a| a.modified.get(&gesture))
+            .or_else(|| self.everywhere_modified.get(&gesture))
+            .filter(|a| **a != Action::Nothing)
+    }
+    /// Combos for this app, then those for all apps.
+    pub fn combos(&self, bundle_id: &str) -> Vec<&Combo> {
+        self.app(bundle_id).map(|a| a.combos.iter().collect::<Vec<_>>()).unwrap_or_default().into_iter()
+            .chain(self.combos.iter()).filter(|c| c.action != Action::Nothing).collect()
+    }
+    /// Turning on or moving the cursor, so it does nothing else.
+    pub fn is_control(&self, g: Gesture) -> bool { self.controls.turn_on == Some(g) || self.controls.cursor == Some(g) }
+    pub fn tweak(&self, g: Gesture) -> Tweak { self.tweaks.get(&g).cloned().unwrap_or_default() }
     pub fn custom(&self, id: u32) -> Option<&Custom> { self.custom.iter().find(|c| c.id == id) }
     /// Built-in gestures, then your own.
     pub fn all_gestures(&self) -> Vec<Gesture> {
-        Gesture::ALL.into_iter().chain(self.custom.iter().map(|c| Gesture::Custom(c.id))).collect()
+        Gesture::ALL.into_iter().chain(self.custom.iter().filter(|c| c.replaces.is_none()).map(|c| Gesture::Custom(c.id))).collect()
     }
     /// What to call a gesture on screen.
     pub fn gesture_name(&self, g: Gesture) -> String {
@@ -334,19 +442,30 @@ impl Config {
     pub fn can_hold(&self, g: Gesture) -> bool {
         match g { Gesture::Custom(id) => self.custom(id).is_some_and(|c| c.kind == Kind::Hold), _ => !g.is_swipe() }
     }
+    /// Your recorded version of a built-in gesture.
+    pub fn version_of(&self, g: Gesture) -> Option<&Custom> { self.custom.iter().find(|c| c.replaces == Some(g)) }
     pub fn remove_custom(&mut self, id: u32) {
+        let g = Gesture::Custom(id);
+        if let Some(c) = self.custom(id) && let Some(b) = c.replaces && let Some(t) = self.tweaks.get_mut(&b) { t.only_mine = false }
         self.custom.retain(|c| c.id != id);
-        self.everywhere.remove(&Gesture::Custom(id));
-        for a in &mut self.apps { a.gestures.remove(&Gesture::Custom(id)); }
+        self.everywhere.remove(&g);
+        self.everywhere_modified.remove(&g);
+        self.combos.retain(|c| c.first != g && c.then != g);
+        self.tweaks.remove(&g);
+        for a in &mut self.apps { a.gestures.remove(&g); a.modified.remove(&g); a.combos.retain(|c| c.first != g && c.then != g); }
+        for c in [&mut self.controls.turn_on, &mut self.controls.cursor] { if *c == Some(g) { *c = None } }
     }
     pub fn parse(text: &str) -> Result<Config, String> {
-        let mut c: Config = toml::from_str(text).map_err(|e| e.to_string())?;
+        let mut c: Config = read_retiring(text)?;
         if c.version < 1 { for (g, a) in newer_gestures() { c.everywhere.entry(g).or_insert(a); } }
+        // Flicking the ring finger was the default but hardly ever caught; touching the pinky is.
+        if c.version < 2 && c.click_finger == ClickFinger::Ring { c.click_finger = ClickFinger::Touch }
+        if c.version < 2 { for (g, a) in mac_moves() { c.everywhere_modified.entry(g).or_insert(a); } }
         c.version = c.version.max(VERSION);
-        let all = c.apps.iter().map(|a| &a.gestures).chain([&c.everywhere]);
+        let all = c.apps.iter().flat_map(|a| [&a.gestures, &a.modified]).chain([&c.everywhere, &c.everywhere_modified]);
         for (g, a) in all.flatten() {
             if *a == Action::Scroll && !g.can_scroll() {
-                return Err(format!("\"{}\" can't scroll; use one to four fingers", g.name()));
+                return Err(format!("\"{}\" can't scroll; use one or two fingers", g.name()));
             }
             if a.needs_holding() && g.is_swipe() { return Err(format!("\"{}\" is over too fast for \"{a}\"", g.name())) }
         }
@@ -360,7 +479,7 @@ impl Config {
             Err(e) => Err(e.to_string()),
         }.and_then(|mut c| {
             match std::fs::read_to_string(custom_path(path)) {
-                Ok(text) => c.custom = toml::from_str::<CustomFile>(&text).map_err(|e| format!("Your own gestures: {e}"))?.gesture,
+                Ok(text) => c.custom = read_retiring::<CustomFile>(&text).map_err(|e| format!("Your own gestures: {e}"))?.gesture,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.to_string()),
             }
@@ -376,6 +495,27 @@ impl Config {
         }
         replace(path, &text)
     }
+}
+
+/// Gestures that were taken out. Older files drop whatever mentions them instead of failing to load.
+const RETIRED: [&str; 2] = ["three fingers", "four fingers"];
+fn read_retiring<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String> {
+    fn mentions(v: &toml::Value) -> bool {
+        match v { toml::Value::String(s) => RETIRED.contains(&s.as_str()), toml::Value::Table(t) => t.values().any(mentions), _ => false }
+    }
+    fn retire(v: &mut toml::Value) {
+        match v {
+            toml::Value::Table(t) => {
+                t.retain(|k, v| !RETIRED.contains(&k) && !matches!(v, toml::Value::String(s) if RETIRED.contains(&s.as_str())));
+                t.iter_mut().for_each(|(_, v)| retire(v));
+            }
+            toml::Value::Array(a) => { a.retain(|v| !(v.is_table() && mentions(v))); a.iter_mut().for_each(retire) }
+            _ => {}
+        }
+    }
+    let mut v: toml::Value = toml::from_str(text).map_err(|e| e.to_string())?;
+    retire(&mut v);
+    v.try_into().map_err(|e: toml::de::Error| e.to_string())
 }
 
 fn custom_path(config: &Path) -> std::path::PathBuf { config.with_file_name("my-gestures.toml") }
