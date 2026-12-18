@@ -26,6 +26,7 @@ Turning your head away pauses them.
 | Swipe left or right, fingers up | Per app: tabs in Brave, sessions in Ghostex |
 | Swipe up or down with your hand level, palm to the floor | Opens Ghostex or Brave |
 | Pinch and move | Moves the cursor (another shape can be chosen under Controls) |
+| Turn your head left or right while pinching | Moves the cursor that way, to reach another screen. Off at first: turn on **Follow my head** in Controls; how far is under Tuning |
 | Touch your pinky to the pinch while pinching | Click, without letting go. Twice for a double click. Can be changed to flicking a finger under Controls |
 | Touch your middle finger to the pinch while pinching | Right click |
 | Both hands pinching | Move together to drag, apart to zoom |

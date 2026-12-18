@@ -21,7 +21,7 @@ fn main() {
         let all = c.rec.update(&scene, t);
         let dt = t - last; last = t;
         for e in &all { if let Event::Scroll(v) = *e { if v > 0.0 { up += dt; top = top.max(v) } else { down += dt; bottom = bottom.min(v) } } }
-        let events: Vec<Event> = all.into_iter().filter(|e| !matches!(e, Event::Move(..) | Event::Scroll(_))).collect();
+        let events: Vec<Event> = all.into_iter().filter(|e| !matches!(e, Event::Move(..) | Event::Look(_) | Event::Scroll(_))).collect();
         if trace {
             let hand = scene.hand.as_ref().map_or("-".to_string(), |h| {
                 let (x, y) = h.center();

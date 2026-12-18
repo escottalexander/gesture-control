@@ -115,7 +115,7 @@ struct Window1(AnyWindowHandle);
 impl Global for Window1 {}
 
 type Change = (&'static str, &'static str, &'static str, f32, f32, f32, fn(&Config) -> f32, fn(&mut Config, f32));
-const TUNERS: [Change; 11] = [
+const TUNERS: [Change; 12] = [
     ("Hold palm to wake", "Longer means fewer accidental wake-ups.", "s", 0.2, 1.5, 0.05,
      |c| c.timing.wake_hold as f32, |c, v| c.timing.wake_hold = v as f64),
     ("Keep recording", "How long your finger can leave your chin before dictation stops.", "s", 0.2, 1.5, 0.05,
@@ -123,6 +123,8 @@ const TUNERS: [Change; 11] = [
     ("Cursor speed", "", "", 100.0, 1200.0, 20.0, |c| c.motion.cursor_speed, |c, v| c.motion.cursor_speed = v),
     ("Cursor steadiness", "Higher is steadier but a little slower to follow.", "", 0.0, 1.0, 0.05,
      |c| c.controls.steadiness, |c, v| c.controls.steadiness = v),
+    ("Head turn distance", "How far the cursor goes when you look well to one side, with \"Follow my head\" on under Controls.", " pt", 300.0, 5000.0, 100.0,
+     |c| c.motion.head_speed, |c, v| c.motion.head_speed = v),
     ("Hold fingers", "How long to hold up fingers, both palms or one of your own gestures.", "s", 0.15, 1.5, 0.05,
      |c| c.timing.count_hold as f32, |c, v| c.timing.count_hold = v as f64),
     ("Hold thumbs up", "This sends things, so keep it fairly long.", "s", 0.3, 2.0, 0.05,
@@ -702,6 +704,8 @@ impl Editor {
                     .child(div().flex().flex_wrap().gap_1().children(ScrollWith::ALL.into_iter().enumerate().map(|(i, s)| Button::new(("scroll", i)).small().label(s.name())
                         .map(|b| if s == c.scroll_with { b.primary() } else { b.outline() }).disabled(locked)
                         .on_click(cx.listener(move |me, _, _, cx| me.change_controls(cx, |c| c.scroll_with = s)))))).into_any_element(),
+                row("Follow my head", "While holding the cursor, turn your head left or right and the cursor follows, to reach another screen without your hand leaving the camera's view. How far is under Tuning.")
+                    .child(toggle("head", c.head_cursor, |c, on| c.head_cursor = on, cx)).into_any_element(),
                 row("Steady while walking", "Senses the rhythm of your steps and moves the cursor with your hand relative to your head. Standing still, moving your head moves nothing. Steadiness itself is under Tuning.")
                     .child(toggle("steady", c.steady_walk, |c, on| c.steady_walk = on, cx)).into_any_element(),
             ], border, muted))
@@ -1039,7 +1043,7 @@ impl Render for Live {
             Event::Do(g) | Event::End(g) => capital(&e.ctl.config.gesture_name(g)),
             Event::Wake => "On".into(), Event::Sleep => "Off".into(), Event::Fist => "Fist".into(), Event::Scroll(_) | Event::ScrollBy(_) => "Scrolling".into(),
             Event::Click(1) => "Click".into(), Event::Click(_) => "Double click".into(), Event::RightClick => "Right click".into(),
-            Event::Grab | Event::Move(..) | Event::Release => "Cursor".into(),
+            Event::Grab | Event::Move(..) | Event::Look(_) | Event::Release => "Cursor".into(),
             Event::DragStart | Event::DragEnd => "Drag".into(), Event::Zoom(_) => "Zoom".into(),
             Event::NearMiss(g, _) => format!("Almost {}", e.ctl.config.gesture_name(g)),
         });

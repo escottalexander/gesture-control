@@ -334,11 +334,13 @@ pub struct Controls {
     pub steady_walk: bool,
     /// 0 follows every movement, 1 is the steadiest.
     pub steadiness: f32,
+    /// While holding the cursor, turning your head moves it left and right, to where you look.
+    pub head_cursor: bool,
 }
 impl Default for Controls {
     fn default() -> Self {
         Controls { turn_on: None, curl_off: true, cursor: None, two_hands: true, right_click: true, scroll_with: ScrollWith::Point, modifier: Modifier::Fist,
-                   steady_walk: true, steadiness: 0.5 }
+                   steady_walk: true, steadiness: 0.5, head_cursor: false }
     }
 }
 
@@ -367,6 +369,9 @@ pub struct Motion {
     pub scroll_deadzone: f32, pub scroll_speed: f32,
     /// Screen points the cursor moves per palm length.
     pub cursor_speed: f32,
+    /// Screen points the cursor moves as your head turns from facing the camera to looking well
+    /// to one side (about 40 degrees).
+    pub head_speed: f32,
 }
 impl Motion {
     /// Palm lengths a swipe must travel. Up and down are shorter: a level hand is already
@@ -377,7 +382,7 @@ impl Motion {
 }
 impl Default for Motion {
     fn default() -> Self {
-        Motion { swipe_distance: 1.1, swipe_window: 0.4, swipe_cooldown: 1.0, scroll_deadzone: 0.25, scroll_speed: 1400.0, cursor_speed: 420.0 }
+        Motion { swipe_distance: 1.1, swipe_window: 0.4, swipe_cooldown: 1.0, scroll_deadzone: 0.25, scroll_speed: 1400.0, cursor_speed: 420.0, head_speed: 1600.0 }
     }
 }
 

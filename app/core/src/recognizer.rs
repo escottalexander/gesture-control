@@ -1,7 +1,7 @@
 //! Turns a stream of camera frames into gesture events. Time is passed in, so it is easy to test.
 use crate::config::{ClickFinger, Controls, Gesture, Modifier, Motion, ScrollWith, Timing, Tweak};
 use crate::custom::{Custom, Kind, Snap};
-use crate::poses::{Hand, Point, Pose, Scene, dist};
+use crate::poses::{Face, Hand, Point, Pose, Scene, dist};
 use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -21,6 +21,9 @@ pub enum Event {
     /// A pinch took hold of the cursor, moved it (in palm lengths), and let go.
     Grab,
     Move(f32, f32),
+    /// The head turned while holding the cursor: how far, as a share of looking well to the side.
+    /// Positive is to your right.
+    Look(f32),
     Release,
     /// A quick pinch. 2 is a double click.
     Click(u8),
@@ -155,7 +158,14 @@ const RESTING: f32 = 1.6;
 /// A finger flicked while pinching: bent and straightened, or the other way round.
 struct Flick { usual: f32, since: Option<f64>, most: f32, frames: u8 }
 
-struct Pinching { flick: Option<Flick>, /** Little and middle fingers. */ touch: [Toucher; 2], /** Since when the cursor has waited for a finger to touch. */ near: Option<f64>, seen: f64, /** Where it began, steadied. */ start: Point, steady: Steadier, moved: bool, used: bool, two: Option<Two>, two_seen: f64 }
+struct Pinching { flick: Option<Flick>, /** Little and middle fingers. */ touch: [Toucher; 2], /** Since when the cursor has waited for a finger to touch. */ near: Option<f64>, seen: f64, /** Where it began, steadied. */ start: Point, steady: Steadier, moved: bool, used: bool, two: Option<Two>, two_seen: f64, look: Option<Look> }
+/// Following the head's turn while holding the cursor: smoothed, and where it last moved the cursor from.
+#[derive(Clone, Copy)]
+struct Look { turn: f32, from: f32, seen: f64 }
+/// Head turn, as `Face::turn` measures it, for looking well to one side (about 40 degrees).
+const LOOK_FULL: f32 = 0.6;
+/// Turns smaller than this back and forth are jitter or the sway of walking, and move nothing.
+const LOOK_SLACK: f32 = 0.04;
 
 /// Steadies slow movement and keeps up with fast movement (the "one euro" filter).
 struct Smooth { at: Point, speed: Point, t: f64, cutoff: f32 }
@@ -713,12 +723,32 @@ impl Recognizer {
             let c = &self.controls;
             let steady = Steadier::new(hand, sway, now, c.steady_walk, c.steadiness);
             self.pinch = Some(Pinching { flick: None, touch: TOUCH_TIPS.map(|t| Toucher::new(tip_gap(hand, t))), near: None, seen: now, start: steady.raw(hand, sway), steady, moved: false,
-                                         used: false, two: None, two_seen: now });
+                                         used: false, two: None, two_seen: now, look: None });
         }
         let two_hands = self.controls.two_hands;
+        let head = self.controls.head_cursor;
         let Some(p) = self.pinch.as_mut() else { return };
         p.seen = now;
         let here = p.steady.raw(hand, sway);
+        // Turning your head moves the cursor to where you look, so it can reach a screen your hand
+        // can't without leaving the picture. Smoothed, with some slack so jitter does nothing.
+        let mut look = 0.0;
+        if let Some(turn) = scene.face.as_ref().filter(|_| head).map(Face::turn) {
+            match &mut p.look {
+                Some(l) if now - l.seen < 0.3 => {
+                    l.turn += 0.35 * (turn - l.turn);
+                    l.seen = now;
+                    let past = (l.turn - l.from).abs() - LOOK_SLACK;
+                    if past > 0.0 {
+                        let step = past * (l.turn - l.from).signum();
+                        l.from += step;
+                        look = step / LOOK_FULL;
+                    }
+                }
+                // A face just found, or found again: start from here rather than jump.
+                _ => p.look = Some(Look { turn, from: turn, seen: now }),
+            }
+        }
 
         // The second hand: pulling apart zooms, moving together drags.
         match scene.other.as_ref().filter(|o| two_hands && shape.is_ok_and(|s| o.pose == s)) {
@@ -823,7 +853,7 @@ impl Recognizer {
             if waiting { return }
         }
         if !p.moved {
-            if dist(p.start, here) < CURSOR_START { return }
+            if dist(p.start, here) < CURSOR_START && look == 0.0 { return }
             p.moved = true;
             p.steady.restart(hand, sway, now); // start from here, so the cursor doesn't jump
             events.push(Event::Grab);
@@ -833,6 +863,7 @@ impl Recognizer {
         let after = p.steady.next(hand, sway, now);
         let (dx, dy) = (after.0 - before.0, after.1 - before.1);
         if dx.hypot(dy) > 1e-4 { events.push(Event::Move(dx, dy)) }
+        if look != 0.0 { events.push(Event::Look(look)) }
     }
 
     fn let_go(&mut self, events: &mut Vec<Event>) {

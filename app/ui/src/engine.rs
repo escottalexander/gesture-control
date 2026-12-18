@@ -200,8 +200,8 @@ impl Engine {
             return;
         }
         for event in self.ctl.rec.update(&self.scene, now) {
-            let small = matches!(event, Event::Move(..) | Event::Scroll(_) | Event::ScrollBy(_));
-            if !matches!(event, Event::Move(..) | Event::End(_)) { self.last = Some((event, Instant::now())) }
+            let small = matches!(event, Event::Move(..) | Event::Look(_) | Event::Scroll(_) | Event::ScrollBy(_));
+            if !matches!(event, Event::Move(..) | Event::Look(_) | Event::End(_)) { self.last = Some((event, Instant::now())) }
             if self.replay.is_some() && !small { eprintln!("replay {now:.1}s: {event:?} in {}", self.front) }
             if matches!(self.mode, Mode::Normal) {
                 let effects = self.ctl.on_event(event, now);
