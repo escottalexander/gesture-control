@@ -11,7 +11,7 @@ pub const WIDTH: f32 = 460.0;
 const HEIGHT: f32 = 680.0;
 
 pub fn state_color(state: State) -> Hsla {
-    rgb(match state { State::Asleep => 0x8c8c99, State::Awake => 0x4dd980, State::Recording => 0xff4d4d, State::Busy => 0xffbf40 }).into()
+    rgb(match state { State::Asleep => 0x8a9693, State::Awake => crate::style::TEAL, State::Recording => 0xff5a52, State::Busy => 0xf2b544 }).into()
 }
 
 /// Line drawings, so you can see what is in view. Never a camera picture.
@@ -69,7 +69,7 @@ pub fn demonstration(make: impl Fn(f32) -> Demo + 'static, color: Hsla, side: f3
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let caption = make(0.0).caption;
     div().flex().items_center().gap_3()
-        .child(div().flex_none().w(px(side)).h(px(side)).rounded_md().overflow_hidden().bg(rgb(0x16161c))
+        .child(div().flex_none().w(px(side)).h(px(side)).rounded_md().overflow_hidden().bg(rgb(crate::style::INK))
             .child(canvas(|_, _, _| (), move |b, _, window, _| {
                 let t = START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
                 let d = make(t);
@@ -138,11 +138,11 @@ impl Render for Hud {
         let color = state_color(v.state);
         let pose = seeing(&engine.scene);
         let line_size = px(if v.lines.len() > 6 { 13.0 } else { 15.0 });
-        let panel = div().flex().gap_3().p_3p5().w_full().rounded(px(16.0)).bg(rgba(0x121217f0)).text_color(white())
+        let panel = div().flex().gap_3().p_3p5().w_full().rounded(px(16.0)).bg(rgba(0x111917f0)).text_color(white())
             .child(
                 div().relative().flex_none().w(px(120.0)).h(px(90.0)).rounded_md().overflow_hidden().bg(rgba(0xffffff12))
                     .child(drawing(&engine.scene, color))
-                    .child(div().absolute().bottom_1().left_1p5().text_size(px(11.0)).text_color(rgb(0xd9d9e6)).child(pose)),
+                    .child(div().absolute().bottom_1().left_1p5().text_size(px(11.0)).text_color(rgb(0xd5e2de)).child(pose)),
             )
             .child(
                 div().flex().flex_col().flex_1().min_w_0().gap_1()
@@ -151,7 +151,7 @@ impl Render for Hud {
                         .child(div().flex_1().min_w_0().truncate().text_size(px(19.0)).font_weight(FontWeight::SEMIBOLD).child(v.title)))
                     .children(v.lines.into_iter().map(|(text, on)| div().px_1p5().py_0p5().rounded_md().truncate().text_size(line_size)
                         .when(on, |d| d.bg(color.opacity(0.28)).font_weight(FontWeight::MEDIUM)).child(text)))
-                    .child(div().text_size(px(13.0)).text_color(rgb(0xc7c7d4)).line_clamp(2).child(v.message)),
+                    .child(div().text_size(px(13.0)).text_color(rgb(0xc2d0cc)).line_clamp(2).child(v.message)),
             );
         // The window is a fixed size and see-through, so the panel can be only as tall as it needs.
         div().size_full().flex().flex_col().items_start().child(panel)

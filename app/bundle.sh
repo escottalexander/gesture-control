@@ -28,6 +28,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 rm -f "$app/Contents/MacOS/gesture-control" "$app/Contents/Resources/libmediapipe.dylib"
 cp "${CARGO_TARGET_DIR:-target}/release/gesture-control" "$app/Contents/MacOS/"
 cp Info.plist "$app/Contents/"
+cp assets/AppIcon.icns "$app/Contents/Resources/"
 cp vendor/hand_landmarker.task vendor/face_landmarker.task "$app/Contents/Resources/"
 unzip -p vendor/mediapipe-1.4.0.whl mediapipe/tasks/c/libmediapipe.dylib > "$app/Contents/Resources/libmediapipe.dylib"
 

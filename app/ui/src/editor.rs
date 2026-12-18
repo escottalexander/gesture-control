@@ -1,6 +1,7 @@
 //! The settings window: what each gesture does in each app, tuning, and accuracy tests.
 use crate::engine::{CameraState, Changed, Engine, Mode, config_path};
 use crate::hud::{demonstration, drawing, replay, seeing, state_color};
+use crate::style::{INK, group, page_head};
 use gesture_core::demo;
 use gesture_core::config::{Action, ClickFinger, Combo, Controls, Modifier, Tweak, AppProfile, Config, GHOSTEX, Gesture, Gestures, Motion, Timing, preset};
 use gesture_core::controller::{State, capital, describe};
@@ -15,7 +16,7 @@ use gpui_component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use gpui_component::switch::Switch;
-use gpui_component::{ActiveTheme, Disableable, Root, Sizable, Theme};
+use gpui_component::{ActiveTheme, Disableable, Root, Sizable};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -120,7 +121,7 @@ impl Editor {
             ..Default::default()
         };
         let opened = cx.open_window(options, |window, cx| {
-            Theme::sync_system_appearance(Some(window), cx);
+            crate::style::apply(window, cx);
             let editor = cx.new(|cx| Editor::new(engine, window, cx));
             cx.new(|cx| Root::new(editor, window, cx))
         });
@@ -143,7 +144,7 @@ impl Editor {
             }));
             tuners.push(Tuner { label, help, unit, get, state });
         }
-        subs.push(cx.observe_window_appearance(window, |_, window, cx| Theme::sync_system_appearance(Some(window), cx)));
+        subs.push(cx.observe_window_appearance(window, |_, window, cx| crate::style::apply(window, cx)));
         // Runs before any shortcut in this app, so even ⌘Q can be recorded.
         let me = cx.weak_entity();
         subs.push(cx.intercept_keystrokes(move |event, _, cx| {
@@ -329,14 +330,15 @@ impl Editor {
         let mut rows = vec![("All apps".to_string(), Scope::Everywhere)];
         rows.extend(self.engine.read(cx).ctl.config.apps.iter().map(|a| (a.name.clone(), Scope::App(a.bundle_id.clone()))));
         let me = cx.entity().downgrade();
-        div().flex().flex_col().flex_none().w(px(200.0)).h_full().p_3().gap_1().border_r_1().border_color(border).bg(sidebar_bg)
-            .child(div().px_2().pb_1().text_xs().text_color(muted).child("Gestures for"))
-            .child(div().id("apps").flex().flex_col().gap_1().min_h_0().overflow_y_scroll()
+        let label = |text: &'static str| div().px_2().pt_3().pb_1().text_sm().font_weight(FontWeight::MEDIUM).text_color(muted).child(text);
+        div().flex().flex_col().flex_none().w(px(204.0)).h_full().px_3().pb_3().pt_1().gap_0p5().border_r_1().border_color(border).bg(sidebar_bg)
+            .child(label("Gestures in"))
+            .child(div().id("apps").flex().flex_col().gap_0p5().min_h_0().overflow_y_scroll()
                 .children(rows.into_iter().enumerate().map(|(i, (name, scope))| {
                     let on = self.tab == Tab::Gestures && self.scope == scope;
                     side_item(("app", i), name, on, cx).on_click(cx.listener(move |me, _, _, cx| { me.tab = Tab::Gestures; me.pick_scope(scope.clone(), cx) }))
                 })))
-            .child(Button::new("add-app").small().outline().label("Add app").dropdown_caret(true).w_full().dropdown_menu(move |menu, _, cx| {
+            .child(Button::new("add-app").small().ghost().label("Add an app").dropdown_caret(true).w_full().text_color(muted).dropdown_menu(move |menu, _, cx| {
                 let have: Vec<String> = me.upgrade().map(|m| m.read(cx).engine.read(cx).ctl.config.apps.iter()
                     .map(|a| a.bundle_id.to_lowercase()).collect()).unwrap_or_default();
                 let mut menu = menu.label("Running apps").max_h(px(420.0)).scrollable(true);
@@ -348,11 +350,12 @@ impl Editor {
                 }
                 menu
             }))
-            .child(div().flex_1())
+            .child(label("Setup"))
             .child(self.tab_button("Your gestures", Tab::Create, cx))
             .child(self.tab_button("Basics", Tab::Basics, cx))
             .child(self.tab_button("Tuning", Tab::Tuning, cx))
-            .child(side_item("file", "Show settings file", false, cx).on_click(|_, _, _| {
+            .child(div().flex_1())
+            .child(div().id("file").px_2().py_1().text_sm().text_color(muted).cursor_pointer().hover(|d| d.text_color(cx.theme().foreground)).child("Show settings file").on_click(|_, _, _| {
                 let path = config_path();
                 let target = if path.exists() { path } else { path.parent().map(Into::into).unwrap_or_default() };
                 let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(target).spawn();
@@ -371,16 +374,24 @@ impl Editor {
             Some(a) => (a.name.clone(), "Applies while this app is in front. Anything not set here uses All apps."),
             None => ("All apps".into(), "Applies in every app that doesn't set the gesture itself."),
         };
-        div().flex().flex_col().gap_4()
+        let all = self.engine.read(cx).ctl.config.all_gestures();
+        let kinds: [(&'static str, fn(Gesture) -> bool); 4] = [
+            ("Dictation", |g| g == Gesture::Chin),
+            ("Swipes", |g| g.is_swipe()),
+            ("Hand shapes", |g| matches!(g, Gesture::One | Gesture::Two | Gesture::ThumbsUp | Gesture::ThumbsDown | Gesture::BothPalms)),
+            ("Yours", |g| matches!(g, Gesture::Custom(_))),
+        ];
+        let groups: Vec<AnyElement> = kinds.into_iter().filter_map(|(title, is)| {
+            let rows: Vec<AnyElement> = all.iter().copied().filter(|g| is(*g)).map(|g| self.row(g, cx)).collect();
+            (!rows.is_empty()).then(|| group(title, None, rows, border, muted).into_any_element())
+        }).collect();
+        div().flex().flex_col().gap_6()
             .child(div().flex().items_start().gap_3()
-                .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
-                    .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(title))
-                    .child(div().text_sm().text_color(muted).child(help)))
-                .children(app.map(|a| Button::new("remove").small().outline().label("Remove app")
+                .child(page_head(title, help, muted).flex_1().min_w_0())
+                .children(app.map(|a| Button::new("remove").small().ghost().label("Remove app")
                     .on_click(cx.listener(move |me, _, _, cx| me.remove_app(&a.bundle_id, cx))))))
             .children(self.modifier_switch(cx))
-            .child(div().flex().flex_col().border_1().border_color(border).rounded_lg()
-                .children(self.engine.read(cx).ctl.config.all_gestures().into_iter().enumerate().map(|(i, g)| self.row(i, g, cx))))
+            .children(groups)
             .when(!self.modified, |d| d.child(self.combo_list(cx)))
             .child(div().text_sm().text_color(muted).child(
                 "Click a gesture's name for its own settings. Turning on and off, the cursor and the modifier hand are under Basics."))
@@ -422,7 +433,7 @@ impl Editor {
         };
         div().flex().flex_col().gap_2()
             .child(div().flex().items_center().gap_3()
-                .child(div().flex_1().flex().flex_col().child(div().font_weight(FontWeight::MEDIUM).child("Combos"))
+                .child(div().flex_1().flex().flex_col().gap_0p5().px_1().child(div().font_weight(FontWeight::SEMIBOLD).child("Combos"))
                     .child(div().text_sm().text_color(muted).child("Two gestures in a row. The first waits a moment to see if the second follows.")))
                 .child(Button::new("add-combo").small().outline().label("Add combo").disabled(locked).on_click(cx.listener(|me, _, _, cx| {
                     let scope = me.scope.clone();
@@ -481,9 +492,9 @@ impl Editor {
         }
     }
 
-    fn row(&self, i: usize, g: Gesture, cx: &mut Context<Self>) -> AnyElement {
+    fn row(&self, g: Gesture, cx: &mut Context<Self>) -> AnyElement {
         let t = cx.theme();
-        let (muted, border, flash) = (t.muted_foreground, t.border, state_color(State::Awake).opacity(0.22));
+        let (muted, flash) = (t.muted_foreground, t.primary.opacity(0.16));
         let engine = self.engine.read(cx);
         let config = &engine.ctl.config;
         let own = self.gestures(cx).get(&g).cloned();
@@ -506,12 +517,12 @@ impl Editor {
             None => self.action_control(Slot::Gesture(g), own, inherited, can_hold, g.can_scroll(), cx),
         };
         let open = self.details.as_ref().is_some_and(|d| d.0 == g);
-        div().flex().flex_col().when(i > 0, |d| d.border_t_1().border_color(border)).when(seen, |d| d.bg(flash))
-            .child(div().flex().items_center().justify_between().gap_4().px_4().py_2().min_h(px(52.0))
-                .child(div().id(("name", i)).flex_1().min_w_0().flex().items_center().gap_2().cursor_pointer()
-                    .child(div().text_color(muted).child(if open { "▾" } else { "▸" }))
+        div().flex().flex_col().when(seen, |d| d.bg(flash))
+            .child(div().flex().items_center().justify_between().gap_4().pl_3().pr_2().py_1p5().min_h(px(46.0))
+                .child(div().id(ElementId::Name(format!("name-{}", g.name()).into())).flex_1().min_w_0().flex().items_center().gap_2().cursor_pointer()
+                    .child(div().w(px(12.0)).text_sm().text_color(muted).child(if open { "▾" } else { "▸" }))
                     .child(div().when(tweak.off, |d| d.text_color(muted)).child(name))
-                    .children(note.map(|n| div().text_xs().px_1p5().rounded_sm().bg(muted.opacity(0.2)).child(n)))
+                    .children(note.map(|n| div().text_size(px(11.5)).px_1p5().rounded_sm().text_color(muted).border_1().border_color(muted.opacity(0.4)).child(n)))
                     .on_click(cx.listener(move |me, _, _, cx| me.toggle_details(g, cx))))
                 .child(control))
             .when(open, |d| d.child(self.details_panel(g, cx)))
@@ -531,10 +542,10 @@ impl Editor {
         let slider = self.details.as_ref().and_then(|d| d.1.clone());
         let (label, unit) = if g.is_swipe() { ("How far", " palms") } else if builtin { ("Hold for", "s") } else { ("How forgiving", "×") };
         let line = |title: &'static str, help: &'static str| div().flex().items_center().gap_4()
-            .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_sm().child(title)).child(div().text_xs().text_color(muted).child(help)));
+            .child(div().flex_1().min_w_0().flex().flex_col().child(div().child(title)).child(div().text_sm().text_color(muted).child(help)));
         let mine = match g { Gesture::Custom(id) => config.custom.iter().find(|c| c.id == id).cloned(), _ => None };
         let accent = t.primary;
-        div().flex().flex_col().gap_3().mx_4().mb_3().p_3().rounded_md().bg(bg.opacity(0.5))
+        div().flex().flex_col().gap_4().mx_3().mb_3().p_4().rounded_md().bg(bg)
             .child(demonstration(move |t| demo::gesture(g, mine.as_ref(), t), accent, 110.0))
             .child(line("Recognize it", "Off means this gesture never fires.")
                 .child(Switch::new("on").checked(!tweak.off).on_click(cx.listener(move |me, on: &bool, _, cx| { let on = *on; me.change_tweak(g, cx, |t| t.off = !on) }))))
@@ -595,15 +606,11 @@ impl Editor {
                     }))
                 }))
         };
-        let section = |rows: Vec<AnyElement>| div().flex().flex_col().border_1().border_color(border).rounded_lg()
-            .children(rows.into_iter().enumerate().map(|(i, r)| div().when(i > 0, |d| d.border_t_1().border_color(border)).child(r)));
         let row = |title: &'static str, help: &'static str| switch_row(title, help, border, muted, false);
         let toggle = |id: &'static str, on: bool, change: fn(&mut Controls, bool), cx: &mut Context<Self>|
             Switch::new(id).checked(on).disabled(locked).on_click(cx.listener(move |me, on: &bool, _, cx| { let on = *on; me.change_controls(cx, |c| change(c, on)) }));
-        div().flex().flex_col().gap_4()
-            .child(div().flex().flex_col().gap_1()
-                .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Basics"))
-                .child(div().text_sm().text_color(muted).child("The gestures that run everything else. A gesture used here does nothing else.")))
+        div().flex().flex_col().gap_6()
+            .child(page_head("Basics", "The gestures that run everything else. A gesture used here does nothing else.", muted))
             .child({
                 let accent = t.primary;
                 let mut shows = vec![];
@@ -617,14 +624,14 @@ impl Editor {
                 }
                 div().grid().grid_cols(2).gap_3().children(shows.into_iter().map(move |b| demonstration(move |t| demo::basic(b, t), accent, 84.0)))
             })
-            .child(section(vec![
+            .child(group("Turning on and off", None, vec![
                 row("Turn on", "Held for a moment while gestures are off.").child(picker("turn-on", c.turn_on, "Raised hand, held still", false)).into_any_element(),
                 row("Turn off by curling", "Show an open palm, then curl it into a fist. Any gesture can also be set to \"Turn off\".")
                     .child(toggle("curl", c.curl_off, |c, on| c.curl_off = on, cx)).into_any_element(),
                 row("Pause when I look away", "Ignores gestures while your head is turned.")
                     .child(Switch::new("away").checked(config.pause_when_away).disabled(locked).on_click(cx.listener(|me, on: &bool, _, cx| { let on = *on; me.engine.update(cx, |e, cx| e.edit(cx, |c| c.pause_when_away = on)) }))).into_any_element(),
-            ]))
-            .child(section(vec![
+            ], border, muted))
+            .child(group("Cursor and clicks", None, vec![
                 row("Cursor", "Hold this shape and move your hand.").child(picker("cursor", c.cursor, "Pinch", true)).into_any_element(),
                 row("Click while pinching", "While holding the cursor, touch your pinky to the pinch, or flick a finger, to click. The cursor waits meanwhile.")
                     .child(div().flex().gap_1().children(ClickFinger::ALL.into_iter().enumerate().map(|(i, f)| Button::new(("finger", i)).small().label(f.name())
@@ -634,13 +641,13 @@ impl Editor {
                 row("Both hands drag and zoom", "The cursor shape with both hands: move them together to drag, apart to zoom.").child(toggle("two", c.two_hands, |c, on| c.two_hands = on, cx)).into_any_element(),
                 row("Steady while walking", "Senses the rhythm of your steps and moves the cursor with your hand relative to your head. Standing still, moving your head moves nothing. Steadiness itself is under Tuning.")
                     .child(toggle("steady", c.steady_walk, |c, on| c.steady_walk = on, cx)).into_any_element(),
-            ]))
-            .child(section(vec![
-                row("Modifier hand", "Hold this with your other hand to switch your gestures to a second set, chosen under each app.")
+            ], border, muted))
+            .child(group("Modifier hand", None, vec![
+                row("Second set", "Hold this with your other hand to switch your gestures to a second set, chosen under each app.")
                     .child(div().flex().gap_1().children(Modifier::ALL.into_iter().enumerate().map(|(i, m)| Button::new(("modifier", i)).small().label(m.name())
                         .map(|b| if m == c.modifier { b.primary() } else { b.outline() }).disabled(locked)
                         .on_click(cx.listener(move |me, _, _, cx| { if m == Modifier::Off { me.modified = false } me.change_controls(cx, |c| c.modifier = m) }))))).into_any_element(),
-            ]))
+            ], border, muted))
             .into_any_element()
     }
 
@@ -662,21 +669,21 @@ impl Editor {
             let tries: Vec<_> = d.recorder.tries().iter().map(|t| (std::rc::Rc::new(t.clip.clone()), t.kept)).collect();
             let (meter, matches) = (d.meter, d.matches);
             let section = |title: &'static str, help: &'static str| div().flex().flex_col().gap_1()
-                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title)).child(div().text_xs().text_color(muted).child(help));
-            card().child(div().font_weight(FontWeight::MEDIUM).child(format!("\"{}\" is recorded", c.name)))
+                .child(div().font_weight(FontWeight::MEDIUM).child(title)).child(div().text_sm().text_color(muted).child(help));
+            card().gap_4().child(div().text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).child(format!("\"{}\" is recorded", c.name)))
                 .children(notes.iter().map(|n| div().text_sm().text_color(warn).child(n.clone())))
                 // 1. Your tries, played back.
                 .child(section("Your tries", "The bright part is what's kept. Redo any that look wrong."))
                 .child(div().flex().gap_2().children(tries.into_iter().enumerate().map(|(i, (clip, kept))| div().flex().flex_col().gap_1()
-                    .child(div().w(px(150.0)).h(px(96.0)).rounded_md().overflow_hidden().bg(rgb(0x16161c)).child(replay(clip, kept, accent)))
+                    .child(div().w(px(150.0)).h(px(96.0)).rounded_md().overflow_hidden().bg(rgb(INK)).child(replay(clip, kept, accent)))
                     .child(Button::new(("redo", i)).xsmall().outline().label(format!("Redo try {}", i + 1)).disabled(!ready)
                         .on_click(cx.listener(move |me, _, _, cx| me.engine.update(cx, |e, cx| e.redo_try(i, cx))))))))
                 // 2. Try it out.
                 .child(section("Try it now", "Do it in front of the camera. The bar fills as you get close; past the line it counts."))
                 .child(div().flex().items_center().gap_3()
-                    .child(div().relative().flex_1().h(px(10.0)).rounded_full().bg(rgb(0x2a2a33)).overflow_hidden()
-                        .child(div().absolute().left_0().top_0().h_full().w(relative(meter)).bg(if meter >= 0.5 { state_color(State::Awake) } else { accent.opacity(0.6) }))
-                        .child(div().absolute().left(relative(0.5)).top_0().h_full().w(px(2.0)).bg(white())))
+                    .child(div().relative().flex_1().h(px(10.0)).rounded_full().bg(t.switch).overflow_hidden()
+                        .child(div().absolute().left_0().top_0().h_full().w(relative(meter)).bg(if meter >= 0.5 { accent } else { accent.opacity(0.45) }))
+                        .child(div().absolute().left(relative(0.5)).top_0().h_full().w(px(2.0)).bg(t.foreground)))
                     .child(div().w(px(110.0)).text_sm().child(format!("Matched {matches} time{}", if matches == 1 { "" } else { "s" }))))
                 // 3. What it does.
                 .children(draft_control.map(|control| div().flex().items_center().gap_3()
@@ -719,17 +726,15 @@ impl Editor {
                     .when(!ready, |d| d.child(div().text_sm().text_color(muted).child("Turn on the camera first."))))
         };
         let mine = engine.ctl.config.custom.clone();
-        div().flex().flex_col().gap_4()
-            .child(div().flex().flex_col().gap_1()
-                .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Your gestures"))
-                .child(div().text_sm().text_color(muted).child("Show the camera a gesture, then choose what it does under All apps or an app.")))
+        div().flex().flex_col().gap_6()
+            .child(page_head("Your gestures", "Show the camera a gesture three times, then choose what it does.", muted))
             .child(top)
-            .when(!mine.is_empty(), |d| d.child(div().flex().flex_col().border_1().border_color(border).rounded_lg()
-                .children(mine.into_iter().enumerate().map(|(i, c)| div().flex().items_center().gap_3().px_4().py_2().when(i > 0, |d| d.border_t_1().border_color(border))
+            .when(!mine.is_empty(), |d| d.child(group("Saved", None, mine.into_iter().enumerate().map(|(i, c)| div().flex().items_center().gap_3().px_4().py_2p5()
                     .child(div().flex_1().min_w_0().flex().flex_col().child(c.name.clone())
                         .child(div().text_sm().text_color(muted).child(format!("{}, {}", c.parts.name(), if c.kind == Kind::Hold { "held still" } else { "movement" }))))
-                    .child(Button::new(("delete", i)).small().outline().label("Delete")
-                        .on_click(cx.listener(move |me, _, _, cx| me.engine.update(cx, |e, cx| e.edit(cx, |config| config.remove_custom(c.id))))))))))
+                    .child(Button::new(("delete", i)).small().ghost().label("Delete")
+                        .on_click(cx.listener(move |me, _, _, cx| me.engine.update(cx, |e, cx| e.edit(cx, |config| config.remove_custom(c.id))))))
+                    .into_any_element()).collect(), border, muted)))
             .into_any_element()
     }
     fn start_recorder(&mut self, cx: &mut Context<Self>) {
@@ -744,27 +749,24 @@ impl Editor {
         let (muted, border) = (t.muted_foreground, t.border);
         let config = &self.engine.read(cx).ctl.config;
         let same = config.timing == Timing::default() && config.motion == Motion::default();
-        div().flex().flex_col().gap_4()
+        div().flex().flex_col().gap_6()
             .child(div().flex().items_start().gap_3()
-                .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
-                    .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Tuning"))
-                    .child(div().text_sm().text_color(muted).child("Distances are in palm lengths, so they don't depend on how far away you stand.")))
-                .child(Button::new("reset").small().outline().label("Reset to defaults").disabled(same)
+                .child(page_head("Tuning", "Distances are in palm lengths, so they don't depend on how far away you stand.", muted).flex_1().min_w_0())
+                .child(Button::new("reset").small().ghost().label("Reset to defaults").disabled(same)
                     .on_click(cx.listener(|me, _, window, cx| {
                         me.engine.update(cx, |e, cx| e.edit(cx, |c| (c.timing, c.motion) = (Timing::default(), Motion::default())));
                         let c = me.engine.read(cx).ctl.config.clone();
                         for t in &me.tuners { let v = (t.get)(&c); t.state.update(cx, |s, cx| s.set_value(v, window, cx)) }
                     }))))
-            .child(div().flex().flex_col().border_1().border_color(border).rounded_lg()
-                .children(self.tuners.iter().enumerate().map(|(i, t)| {
+            .child(group("Timing and distance", None, self.tuners.iter().map(|t| {
                     let v = t.state.read(cx).value().end();
                     let shown = if v >= 100.0 { format!("{v:.0}{}", t.unit) } else { format!("{v:.2}{}", t.unit) };
-                    div().flex().items_center().gap_4().px_4().py_2p5().when(i > 0, |d| d.border_t_1().border_color(border))
+                    div().flex().items_center().gap_4().px_4().py_2p5()
                         .child(div().flex_1().min_w_0().flex().flex_col().child(t.label)
                             .when(!t.help.is_empty(), |d| d.child(div().text_sm().text_color(muted).child(t.help))))
                         .child(div().w(px(180.0)).child(Slider::new(&t.state)))
-                        .child(div().w(px(80.0)).text_right().text_sm().child(shown))
-                })))
+                        .child(div().w(px(80.0)).text_right().text_sm().child(shown)).into_any_element()
+                }).collect(), border, muted))
             .child(self.samples(cx))
             .into_any_element()
     }
@@ -776,12 +778,7 @@ impl Editor {
         let engine = self.engine.read(cx);
         let ready = engine.camera == CameraState::On;
         let (capturing, saved) = (engine.capturing(), engine.last_capture.clone());
-        div().flex().flex_col().gap_2().p_4().border_1().border_color(border).rounded_lg()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Record samples"))
-            .child(div().text_sm().text_color(muted).child(
-                "For a gesture that keeps getting missed: start this, then do it the way you naturally would, several times, for 30 seconds. \
-                 Only the tracked points are saved, never video, in a file you can share for tuning."))
-            .child(div().flex().items_center().gap_2()
+        let body = div().flex().items_center().gap_2().px_4().py_3()
                 .child(match capturing {
                     Some(left) => Button::new("capture-stop").danger().label(format!("Stop ({left:.0}s left)"))
                         .on_click(cx.listener(|me, _, _, cx| me.engine.update(cx, |e, cx| e.stop_capture(cx)))),
@@ -794,8 +791,9 @@ impl Editor {
                         .child(Button::new("capture-show").small().ghost().label("Show in Finder").on_click(move |_, _, _| {
                             let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(&path).spawn();
                         }))
-                })))
-            .into_any_element()
+                }));
+        group("Record samples", Some("For a gesture that keeps getting missed: start this, then do it your natural way several times for 30 seconds. \
+            Only the tracked points are saved, never video."), vec![body.into_any_element()], border, muted).into_any_element()
     }
 
     // ---- right side ----
@@ -810,7 +808,7 @@ impl Editor {
         let me = cx.entity().downgrade();
         let setting = |title: &'static str, help: &'static str, switch: Switch| div().flex().items_start().gap_3()
             .child(div().flex_1().min_w_0().flex().flex_col().child(title).child(div().text_sm().text_color(muted).child(help))).child(switch);
-        div().id("status").flex().flex_col().flex_none().w(px(270.0)).h_full().p_4().gap_4().border_l_1().border_color(border).overflow_y_scroll()
+        div().id("status").flex().flex_col().flex_none().w(px(264.0)).h_full().p_4().gap_5().border_l_1().border_color(border).bg(cx.theme().sidebar).overflow_y_scroll()
             .child(self.live.clone())
             .when(!actions::can_press_keys(), |d| d.child(div().flex().flex_col().gap_2().p_3().rounded_lg().border_1().border_color(border)
                 .child(div().text_sm().child("The cursor, scrolling and shortcuts need Accessibility access. Allow opens the list: turn on Gesture Control there."))
@@ -840,14 +838,15 @@ impl Editor {
 }
 
 fn switch_row(title: &'static str, help: &'static str, border: Hsla, muted: Hsla, line: bool) -> Div {
-    div().flex().items_center().gap_4().px_4().py_2p5().when(line, |d| d.border_t_1().border_color(border))
-        .child(div().flex_1().min_w_0().flex().flex_col().child(title).child(div().text_sm().text_color(muted).child(help)))
+    div().flex().items_center().gap_4().px_4().py_3().when(line, |d| d.border_t_1().border_color(border))
+        .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5().child(title).child(div().max_w(px(460.0)).text_sm().text_color(muted).child(help)))
 }
 
 fn side_item(id: impl Into<ElementId>, name: impl Into<SharedString>, on: bool, cx: &App) -> Stateful<Div> {
-    let (active, hover) = (cx.theme().secondary_active, cx.theme().secondary);
-    div().id(id).w_full().flex_none().px_2().py_1p5().rounded_md().truncate().cursor_pointer()
-        .map(|d| if on { d.bg(active).font_weight(FontWeight::MEDIUM) } else { d.hover(|d| d.bg(hover)) }).child(name.into())
+    let t = cx.theme();
+    let (active, hover, accent) = (t.secondary_active, t.secondary_hover, t.primary);
+    div().id(id).w_full().flex_none().px_2().py_1().rounded_md().truncate().cursor_pointer()
+        .map(|d| if on { d.bg(active).text_color(accent).font_weight(FontWeight::MEDIUM) } else { d.hover(|d| d.bg(hover)) }).child(name.into())
 }
 
 fn combos_mut<'a>(c: &'a mut Config, scope: &Scope) -> Option<&'a mut Vec<Combo>> {
@@ -912,7 +911,7 @@ impl Render for Editor {
             .children(unsaved.map(|e| div().px_4().py_2().text_sm().bg(danger.opacity(0.15)).child(e)))
             .child(div().flex().flex_1().min_h_0()
                 .child(self.sidebar(cx))
-                .child(div().flex_1().min_w_0().h_full().child(div().size_full().p_5().child(body).overflow_y_scrollbar()))
+                .child(div().flex_1().min_w_0().h_full().child(div().size_full().px_8().py_6().child(div().max_w(px(820.0)).child(body)).overflow_y_scrollbar()))
                 .child(self.status(cx)))
     }
 }
@@ -938,7 +937,7 @@ impl Render for Live {
         });
         let color = state_color(if e.ctl.is_recording() { State::Recording } else if e.ctl.rec.awake { State::Awake } else { State::Asleep });
         div().flex().flex_col().gap_2()
-            .child(div().relative().w_full().h(px(178.0)).rounded_lg().overflow_hidden().bg(rgb(0x16161c))
+            .child(div().relative().w_full().h(px(178.0)).rounded_lg().overflow_hidden().bg(rgb(INK))
                 .child(drawing(&e.scene, color))
                 .children(last.map(|t| div().absolute().bottom_2().left_2().px_2().py_0p5().rounded_md().bg(color.opacity(0.3))
                     .text_color(white()).text_sm().child(t))))

@@ -1,6 +1,7 @@
 mod editor;
 mod engine;
 mod hud;
+mod style;
 
 use gpui::{prelude::*, *};
 use std::path::PathBuf;
