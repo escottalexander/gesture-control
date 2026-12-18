@@ -1,7 +1,7 @@
 //! Turns 21 MediaPipe hand landmarks into a named pose.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Pose { None, Palm, Fist, Thumb, ThumbDown, Pinch, One, Two, Three, Four, /** One finger touching the chin. */ Chin }
+pub enum Pose { None, Palm, Fist, Thumb, ThumbDown, Pinch, /** All fingertips together on the thumb: scrolls. */ Bunch, One, Two, /** One finger touching the chin. */ Chin }
 
 impl Pose {
     pub fn label(self) -> &'static str {
@@ -13,14 +13,12 @@ impl Pose {
             Pose::ThumbDown => "thumbs down",
             Pose::Chin => "finger on chin",
             Pose::Pinch => "pinch",
+            Pose::Bunch => "fingertips together",
             Pose::One => "one finger",
             Pose::Two => "two fingers",
-            Pose::Three => "three fingers",
-            Pose::Four => "four fingers",
         }
     }
-    /// The thumb often looks tucked in mid-swipe, so four fingers counts as an open hand too.
-    pub fn is_open(self) -> bool { matches!(self, Pose::Palm | Pose::Four) }
+    pub fn is_open(self) -> bool { self == Pose::Palm }
 }
 
 pub type Point = (f32, f32);
@@ -52,13 +50,14 @@ pub fn dist(a: Point, b: Point) -> f32 { (a.0 - b.0).hypot(a.1 - b.1) }
 
 impl Hand {
     /// `landmarks` are normalized 0..1 and come from an unmirrored camera image.
-    pub fn new(landmarks: &[Point; 21], aspect: f32, was_pinching: bool) -> Hand {
+    /// `before` is this hand's pose a moment ago, so a pose holds on a little more loosely once showing.
+    pub fn new(landmarks: &[Point; 21], aspect: f32, before: Pose) -> Hand {
         let pts = landmarks.map(|(x, y)| ((1.0 - x) * aspect, y));
         // The larger of palm length and stretched palm width, so tilting the hand matters less.
         let scale = dist(pts[WRIST], pts[MIDDLE_MCP])
             .max(1.3 * dist(pts[INDEX_MCP], pts[PINKY_MCP]))
             .max(1e-6);
-        Hand { pose: classify(&pts, scale, was_pinching), pts, scale, aspect }
+        Hand { pose: classify(&pts, scale, before), pts, scale, aspect }
     }
 
     /// Palm base points barely move when the fingers bend, unlike the fingertips.
@@ -70,6 +69,27 @@ impl Hand {
         let lean = (k.0 - w.0).abs().atan2(w.1 - k.1).to_degrees(); // 0 when pointing straight up
         width / length >= 0.42 && lean <= 35.0
     }
+    /// Palm towards the floor: fingers pointing sideways, or towards the camera so the palm
+    /// looks short and wide. Upright hands stay well inside both limits, even mid-swipe.
+    pub fn level(&self) -> bool {
+        let (w, k) = (self.pts[WRIST], self.pts[MIDDLE_MCP]);
+        let length = dist(w, k).max(1e-6);
+        let width = dist(self.pts[INDEX_MCP], self.pts[PINKY_MCP]);
+        let lean = (k.0 - w.0).abs().atan2(w.1 - k.1).to_degrees();
+        width / length > 1.1 || lean > 60.0
+    }
+    /// The index finger pointing, the middle and ring fingers curled: how far it leans, in palm
+    /// lengths from knuckle to tip, down positive. About 0 is straight at the screen. The little
+    /// finger often drifts out a bit, so it only has to be loosely curled. Tilted down, the index
+    /// foreshortens towards the wrist, so its tip only has to stay clear of a fist. A finger aimed
+    /// straight at the camera is too short to read its lean steadily, so it doesn't count.
+    pub fn pointing(&self) -> Option<f32> {
+        let reach = |i: usize| dist(self.pts[i], self.pts[WRIST]);
+        let curled = [(10, 12, 1.05), (14, 16, 1.05), (18, 20, 1.2)].iter().all(|&(pip, tip, k)| reach(tip) < k * reach(pip));
+        let palm = dist(self.pts[WRIST], self.pts[MIDDLE_MCP]).max(1e-6);
+        let showing = dist(self.pts[INDEX_MCP], self.pts[INDEX_TIP]) / palm > 0.4;
+        (curled && showing && reach(INDEX_TIP) > 0.8 * reach(6)).then(|| (self.pts[INDEX_TIP].1 - self.pts[INDEX_MCP].1) / palm)
+    }
     pub fn center(&self) -> Point {
         let ids = [WRIST, INDEX_MCP, MIDDLE_MCP, PINKY_MCP];
         let sum = ids.iter().fold((0.0, 0.0), |s, &i| (s.0 + self.pts[i].0, s.1 + self.pts[i].1));
@@ -77,15 +97,23 @@ impl Hand {
     }
 }
 
-fn classify(p: &[Point; 21], scale: f32, was_pinching: bool) -> Pose {
+fn classify(p: &[Point; 21], scale: f32, before: Pose) -> Pose {
     let wrist = p[WRIST];
     let reach = |i: usize| dist(p[i], wrist);
     let extended = FINGERS.map(|(pip, tip)| reach(tip) > 1.12 * reach(pip));
     let curled = FINGERS.map(|(pip, tip)| reach(tip) < reach(pip));
 
+    // Every fingertip gathered on the thumb, held up rather than tucked into the palm. From a pinch it
+    // has to be tighter, since clicking brings a finger or two over to the pinch.
+    let farthest = FINGERS.iter().map(|&(_, tip)| dist(p[tip], p[THUMB_TIP])).fold(0.0, f32::max) / scale;
+    let raised = FINGERS.iter().all(|&(_, tip)| reach(tip) / scale > 0.95);
+    let limit = match before { Pose::Bunch => 0.45, Pose::Pinch => 0.22, _ => 0.32 };
+    if raised && farthest < limit {
+        return Pose::Bunch;
+    }
     // In a fist the thumb also sits near the index tip, but that tip is tucked in by the palm.
     let gap = dist(p[THUMB_TIP], p[INDEX_TIP]) / scale;
-    if gap < (if was_pinching { 0.42 } else { 0.27 }) && reach(INDEX_TIP) / scale > 1.1 {
+    if gap < (if before == Pose::Pinch { 0.42 } else { 0.27 }) && reach(INDEX_TIP) / scale > 1.1 {
         return Pose::Pinch;
     }
     if curled.iter().all(|&c| c) {
@@ -99,12 +127,10 @@ fn classify(p: &[Point; 21], scale: f32, was_pinching: bool) -> Pose {
         return Pose::None; // upside down
     }
     match extended {
-        [true, true, true, true] => {
-            if dist(p[THUMB_TIP], p[INDEX_MCP]) / scale > 0.55 { Pose::Palm } else { Pose::Four }
-        }
+        // Thumb out or tucked alongside: mid-swipe it often looks tucked.
+        [true, true, true, true] => Pose::Palm,
         [true, false, false, false] => Pose::One,
         [true, true, false, false] => Pose::Two,
-        [true, true, true, false] => Pose::Three,
         _ => Pose::None,
     }
 }
@@ -202,11 +228,11 @@ impl Scene {
     pub fn next(&self, hands: &[[Point; 21]], face: Option<Face>, aspect: f32) -> Scene {
         let mut found: Vec<Hand> = vec![];
         for l in hands {
-            let mut h = Hand::new(l, aspect, false);
+            let mut h = Hand::new(l, aspect, Pose::None);
             let before = [&self.hand, &self.other].into_iter().flatten().min_by(|a, b|
                 dist(a.center(), h.center()).total_cmp(&dist(b.center(), h.center())));
-            if before.is_some_and(|b| b.pose == Pose::Pinch && dist(b.center(), h.center()) < 1.5 * h.scale) {
-                h = Hand::new(l, aspect, true);
+            if let Some(b) = before.filter(|b| matches!(b.pose, Pose::Pinch | Pose::Bunch) && dist(b.center(), h.center()) < 1.5 * h.scale) {
+                h = Hand::new(l, aspect, b.pose);
             }
             // MediaPipe sometimes reports one hand twice.
             if !found.iter().any(|f| dist(f.center(), h.center()) < 0.5 * f.scale) { found.push(h) }

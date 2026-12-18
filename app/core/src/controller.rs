@@ -1,6 +1,6 @@
 //! Decides what each gesture does. Returns effects for the app to carry out, and is told the
 //! outcome through `on_reply`, so it never touches the Mac itself.
-use crate::config::{Action, COMBO_WITHIN, Config, GHOSTEX, Gesture};
+use crate::config::{Action, COMBO_WITHIN, Config, GHOSTEX, Gesture, ScrollWith};
 use crate::custom::Custom;
 use crate::keys;
 use crate::recognizer::{Event, Miss, Recognizer};
@@ -62,6 +62,8 @@ pub struct View {
 }
 
 const ASLEEP: &str = "Hold up an open palm to start";
+/// Pixels per palm length when dragging to scroll, as a share of the scroll speed.
+const DRAG_SCROLL: f32 = 0.45;
 struct Holding { gesture: Gesture, action: Action }
 
 /// The first gesture of a combo, waiting to see whether the second follows.
@@ -119,7 +121,6 @@ impl Controller {
     pub fn watch_for(&mut self, bundle_id: &str, every_custom: bool) {
         let c = &self.config;
         let with = |want: Action| c.all_gestures().into_iter().filter(|g| c.action(bundle_id, *g) == Some(&want)).collect();
-        self.rec.scrolling = with(Action::Scroll);
         self.rec.toggles = with(Action::ToggleRecord);
         let combos = c.combos(bundle_id);
         let wanted = |g: Gesture| every_custom || c.is_control(g) || c.action(bundle_id, g).is_some()
@@ -154,7 +155,7 @@ impl Controller {
     pub fn is_recording(&self) -> bool { self.recording }
 
     pub fn on_event(&mut self, event: Event, now: f64) -> Vec<Effect> {
-        if !matches!(event, Event::Scroll(_)) { self.last_scroll = None }
+        if !matches!(event, Event::Scroll(_) | Event::ScrollBy(_)) { self.last_scroll = None }
         match event {
             Event::Wake => {
                 self.say("Ready", Sound::Wake);
@@ -166,6 +167,7 @@ impl Controller {
             }
             Event::Fist => self.cancel(),
             Event::Scroll(v) => self.scroll(v, now),
+            Event::ScrollBy(by) => self.scroll_by(by, now),
             Event::Do(g) if self.rec.modified => match self.config.modified_action(&self.front, g).cloned() {
                 Some(a) => self.run(g, a, now),
                 None => self.message = format!("{} with the modifier does nothing here", capital(&self.config.gesture_name(g))),
@@ -203,8 +205,8 @@ impl Controller {
                 self.out.push(Effect::Click(n));
             }
             Event::NearMiss(g, miss) => {
-                // Only a word in the panel, and not too often.
-                if now - self.last_hint > 2.5 {
+                // Only a word in the panel, only if asked for, and not too often.
+                if self.config.coach && now - self.last_hint > 2.5 {
                     self.last_hint = now;
                     let name = capital(&self.config.gesture_name(g));
                     self.message = match miss {
@@ -287,7 +289,7 @@ impl Controller {
     // ---- actions ----
     fn perform(&mut self, action: Action) {
         match action {
-            Action::Nothing | Action::Scroll | Action::ToggleRecord | Action::Help | Action::Record
+            Action::Nothing | Action::ToggleRecord | Action::Help | Action::Record
                 | Action::Click | Action::DoubleClick | Action::TurnOff => {}
             Action::Confirm => self.confirm(),
             Action::Session(n) => match n <= self.sessions.len() {
@@ -325,6 +327,15 @@ impl Controller {
         self.selected = Some(i);
         self.say("Ready to dictate", Sound::Select);
         self.out.push(Effect::FocusSession(self.sessions[i].id.clone()));
+    }
+
+    /// Palm lengths moved, as pixels.
+    fn scroll_by(&mut self, by: f32, now: f64) {
+        match self.last_scroll.replace(now) {
+            None => self.out.push(Effect::PointAtFrontWindow),
+            Some(_) => self.out.push(Effect::Scroll(by * self.config.motion.scroll_speed * DRAG_SCROLL)),
+        }
+        self.message = "Scrolling".into();
     }
 
     fn scroll(&mut self, value: f32, now: f64) {
@@ -423,6 +434,9 @@ impl Controller {
     }
 
     // ---- display ----
+    /// Every gesture is on show, as asked for with "show gestures".
+    pub fn showing_help(&self) -> bool { self.help_until.is_some() }
+
     pub fn view(&self) -> View {
         if self.help_until.is_some() { return self.help() }
         if self.rec.paused {
@@ -452,7 +466,7 @@ impl Controller {
     fn help(&self) -> View {
         let c = &self.config;
         let modified = self.rec.modified;
-        let mut lines: Vec<(String, bool)> = c.all_gestures().into_iter().filter_map(|g| {
+        let mut lines: Vec<(String, bool)> = c.all_gestures().into_iter().filter(|g| !c.is_control(*g)).filter_map(|g| {
             let a = if modified { c.modified_action(&self.front, g) } else { c.action(&self.front, g) }?;
             Some((format!("{}: {}", capital(&c.gesture_name(g)), describe(a)), false))
         }).collect();
@@ -461,6 +475,9 @@ impl Controller {
         let flick = self.config.click_finger.how().map(str::to_string);
         lines.extend(flick.map(|t| (t, false)));
         if self.config.controls.right_click { lines.push(("Pinching, touch your middle finger to the pinch: right click".into(), false)) }
+        if self.config.controls.scroll_with != ScrollWith::Off {
+            lines.push((format!("Scroll: {}", self.config.controls.scroll_with.name().to_lowercase()), false))
+        }
         lines.extend(["Pinch and move: cursor", "Both hands pinching: drag or zoom", "Open palm, then fist: turn off"]
             .map(|t| (t.to_string(), false)));
         View { state: State::Awake, title: self.front_name.clone(), lines, message: String::new() }
@@ -476,7 +493,6 @@ pub fn describe(a: &Action) -> String {
             None => format!("press {}", keys::parse(k).map_or(k.clone(), |c| c.symbols())),
         },
         Action::Type(t) => format!("type \"{t}\""),
-        Action::Scroll => "scroll".into(),
         Action::Record => "dictate while held".into(),
         Action::ToggleRecord => "start or finish dictating".into(),
         Action::Help => "show all gestures".into(),

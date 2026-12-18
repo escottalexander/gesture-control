@@ -13,10 +13,15 @@ fn main() {
     let mut c = Controller::new(Config::default());
     c.rec.awake = true;
     let mut scene = Scene::default();
+    // Seconds scrolling up and down, and the fastest each way.
+    let (mut up, mut down, mut top, mut bottom, mut last) = (0.0, 0.0, 0.0f32, 0.0f32, 0.0);
     for f in text.lines().filter_map(Frame::parse) {
         scene = scene.next(&f.raw_hands(), f.face(), f.aspect);
         let t = 100.0 + f.t;
-        let events: Vec<Event> = c.rec.update(&scene, t).into_iter().filter(|e| !matches!(e, Event::Move(..) | Event::Scroll(_))).collect();
+        let all = c.rec.update(&scene, t);
+        let dt = t - last; last = t;
+        for e in &all { if let Event::Scroll(v) = *e { if v > 0.0 { up += dt; top = top.max(v) } else { down += dt; bottom = bottom.min(v) } } }
+        let events: Vec<Event> = all.into_iter().filter(|e| !matches!(e, Event::Move(..) | Event::Scroll(_))).collect();
         if trace {
             let hand = scene.hand.as_ref().map_or("-".to_string(), |h| {
                 let (x, y) = h.center();
@@ -28,4 +33,5 @@ fn main() {
         }
         for e in events { let _ = c.on_event(e, t); }
     }
+    if up + down > 0.0 { println!("scrolled up {up:.1}s (fastest {top:.2}), down {down:.1}s (fastest {bottom:.2})") }
 }

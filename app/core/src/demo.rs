@@ -1,13 +1,13 @@
 //! Little line-drawing animations of how to do each gesture, with a sentence saying what matters.
 //! Drawn in a square box: (0, 0) top left, (1, 1) bottom right, as you see yourself in the preview.
-use crate::config::{ClickFinger, Gesture};
+use crate::config::{ClickFinger, Gesture, ScrollWith};
 use crate::custom::{Custom, Kind, Parts};
-use crate::poses::{BONES, Point};
+use crate::poses::Point;
 
 /// One moment of a demonstration.
 pub struct Demo {
-    /// The hands, drawn bright.
-    pub lines: Vec<Vec<Point>>,
+    /// The hands, drawn solid.
+    pub hands: Vec<Solid>,
     /// A face, and arrows showing the way to move, drawn faint.
     pub faint: Vec<Vec<Point>>,
     pub caption: String,
@@ -15,52 +15,14 @@ pub struct Demo {
 
 /// The things on the Basics page worth showing.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Basic { TurnOn, TurnOff, Cursor, Click(ClickFinger), RightClick, TwoHands }
+pub enum Basic { TurnOn, TurnOff, Cursor, Click(ClickFinger), RightClick, TwoHands, Scroll(ScrollWith) }
 
 /// Each demonstration repeats this often, in seconds.
 pub const LOOP: f32 = 2.6;
 
 type Shape = [Point; 21];
+use crate::hand3d::{self as h3, Solid, Spec};
 
-/// An upright hand, palm towards the camera, in palm lengths around its middle.
-/// `fingers` lists those raised: t(humb), i(ndex), m(iddle), r(ing), p(inky).
-fn shape(fingers: &str) -> Shape {
-    let mut p = [(0.0f32, 0.55f32); 21];
-    let knuckles = [(-0.36, -0.4), (-0.12, -0.46), (0.12, -0.44), (0.34, -0.36)];
-    let lengths = [0.95, 1.05, 0.98, 0.78];
-    let fan = [-0.12, -0.03, 0.05, 0.14];
-    for (n, letter) in "imrp".chars().enumerate() {
-        let (k, len, lean) = (knuckles[n], lengths[n], fan[n]);
-        let joints: [Point; 4] = if fingers.contains(letter) {
-            std::array::from_fn(|j| { let f = len * j as f32 / 3.0; (k.0 + lean * f, k.1 - f) })
-        } else {
-            // Curled: up a little, then folded down over the palm.
-            [k, (k.0, k.1 - 0.22), (k.0 + 0.02, k.1 - 0.05), (k.0 + 0.02, k.1 + 0.08)]
-        };
-        p[5 + 4 * n..9 + 4 * n].copy_from_slice(&joints);
-    }
-    let thumb = if fingers.contains('t') { [(-0.3, 0.32), (-0.55, 0.12), (-0.75, -0.08), (-0.9, -0.26)] }
-        else { [(-0.3, 0.32), (-0.45, 0.1), (-0.32, -0.12), (-0.12, -0.2)] };
-    p[1..5].copy_from_slice(&thumb);
-    p
-}
-fn thumb_up() -> Shape {
-    let mut p = shape("");
-    p[1..5].copy_from_slice(&[(-0.3, 0.2), (-0.45, -0.2), (-0.48, -0.6), (-0.48, -0.95)]);
-    p
-}
-fn upside_down(mut p: Shape) -> Shape { for q in &mut p { q.1 = -q.1 } p }
-fn pinch(touch: f32) -> Shape {
-    let mut p = shape("mrp");
-    // Index bends over to meet the thumb tip.
-    (p[6], p[7], p[8]) = ((-0.5, -0.72), (-0.62, -0.78), (-0.66, -0.66));
-    (p[3], p[4]) = ((-0.6, -0.3), (-0.66, -0.6));
-    // The little finger folds over to where thumb and index meet.
-    let folded = [(0.2, -0.62), (-0.1, -0.7), (-0.52, -0.66)];
-    for (k, f) in folded.iter().enumerate() { p[18 + k] = lerp(p[18 + k], *f, touch.clamp(0.0, 1.0)) }
-    p
-}
-fn blend(a: &Shape, b: &Shape, f: f32) -> Shape { std::array::from_fn(|i| lerp(a[i], b[i], f)) }
 fn lerp(a: Point, b: Point, f: f32) -> Point { (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f) }
 
 /// 0 before `from`, 1 after `to`, smoothly in between.
@@ -69,9 +31,19 @@ fn ramp(u: f32, from: f32, to: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
-fn bones(p: &Shape, at: Point, size: f32) -> Vec<Vec<Point>> {
-    BONES.iter().map(|&(a, b)| vec![(at.0 + p[a].0 * size, at.1 + p[a].1 * size), (at.0 + p[b].0 * size, at.1 + p[b].1 * size)]).collect()
+/// A posed hand with the middle of its palm at `at`.
+fn hand(s: &Spec, at: Point, size: f32) -> Solid { Solid::new(&h3::pose(s), at, size, false) }
+fn hand_between(a: &Spec, b: &Spec, f: f32, at: Point, size: f32) -> Solid { Solid::new(&h3::blend(a, b, f), at, size, false) }
+/// Your left hand, for two-handed gestures.
+fn left_hand(s: &Spec, at: Point, size: f32) -> Solid { Solid::new(&h3::pose(s), at, size, true) }
+/// A recorded hand, drawn flat.
+fn flat(p: &Shape, at: Point, size: f32) -> Solid {
+    let palm = crate::poses::dist(p[0], p[9]).max(0.2);
+    Solid { pts: p.map(|q| (at.0 + q.0 * size, at.1 + q.1 * size)), depth: [0.0; 21], size: size * palm }
 }
+fn one() -> Spec { h3::fingers_up([true, false, false, false]) }
+fn two() -> Spec { h3::fingers_up([true, true, false, false]) }
+
 fn arrow(from: Point, to: Point) -> Vec<Vec<Point>> {
     let (dx, dy) = (to.0 - from.0, to.1 - from.1);
     let len = dx.hypot(dy).max(1e-4);
@@ -85,7 +57,7 @@ fn simple_face() -> Vec<Vec<Point>> {
          vec![(0.44, 0.47), (0.5, 0.49), (0.56, 0.47)]]
 }
 const CHIN: Point = (0.5, 0.59);
-const SIZE: f32 = 0.24;
+const SIZE: f32 = 0.3;
 
 fn swipe(g: Gesture, u: f32) -> Demo {
     let way = match g { Gesture::SwipeLeft => (-1.0, 0.0), Gesture::SwipeRight => (1.0, 0.0), Gesture::SwipeUp => (0.0, -1.0), _ => (0.0, 1.0) };
@@ -95,18 +67,27 @@ fn swipe(g: Gesture, u: f32) -> Demo {
     let at = lerp(start, end, ramp(u, 0.35, 0.52));
     let shown = u < 0.82; // then gone, so it doesn't look like swiping back
     let side = match g { Gesture::SwipeLeft => "left", Gesture::SwipeRight => "right", Gesture::SwipeUp => "up", _ => "down" };
-    let stop = if way.1 != 0.0 { ", stopping with your hand still in view" } else { "" };
+    let (spec, caption) = if way.1 != 0.0 {
+        (h3::level(), format!("Hold your hand level, palm to the floor, and move it about a hand length {side}."))
+    } else {
+        (h3::palm(), format!("Sweep your open hand, fingers up, about one and a half hand lengths {side}. Bring it back curled or out of view."))
+    };
     Demo {
-        lines: if shown { bones(&shape("timrp"), at, SIZE * 0.8) } else { vec![] },
+        hands: if shown { vec![hand(&spec, at, SIZE * 0.75)] } else { vec![] },
         faint: arrow((start.0, start.1 - 0.25), (end.0, end.1 - 0.25)),
-        caption: format!("Sweep your open hand about one and a half hand lengths {side}{stop}. Bring it back curled or out of view."),
+        caption,
     }
 }
 
-fn held(p: Shape, u: f32, caption: &str) -> Demo {
+fn held(s: Spec, u: f32, caption: &str) -> Demo {
+    let rise = ramp(u, 0.0, 0.18);
+    let at = (0.5, 0.5 + 0.1 * (1.0 - rise));
+    Demo { hands: if u < 0.9 { vec![hand(&s, at, SIZE).centred(at)] } else { vec![] }, faint: vec![], caption: caption.into() }
+}
+fn held_flat(p: Shape, u: f32, caption: &str) -> Demo {
     let rise = ramp(u, 0.0, 0.18);
     let at = (0.5, 0.62 + 0.12 * (1.0 - rise));
-    Demo { lines: if u < 0.9 { bones(&p, at, SIZE) } else { vec![] }, faint: vec![], caption: caption.into() }
+    Demo { hands: if u < 0.9 { vec![flat(&p, at, SIZE * 0.8)] } else { vec![] }, faint: vec![], caption: caption.into() }
 }
 
 /// How to do a gesture. `mine` is your recorded version of it, or the gesture itself if it's yours.
@@ -115,26 +96,27 @@ pub fn gesture(g: Gesture, mine: Option<&Custom>, t: f32) -> Demo {
     if let Some(c) = mine { return custom(c, u) }
     match g {
         Gesture::SwipeLeft | Gesture::SwipeRight | Gesture::SwipeUp | Gesture::SwipeDown => swipe(g, u),
-        Gesture::One => held(shape("i"), u, "Raise one finger with your hand upright, flat to the camera and still, for half a second."),
-        Gesture::Two => held(shape("im"), u, "Raise two fingers with your hand upright, flat to the camera and still, for half a second."),
-        Gesture::ThumbsUp => held(thumb_up(), u, "A thumbs up, held still for a moment."),
-        Gesture::ThumbsDown => held(upside_down(thumb_up()), u, "A thumbs down, held still for a moment."),
+        Gesture::One => held(one(), u, "Raise one finger with your hand upright, flat to the camera and still, for half a second."),
+        Gesture::Two => held(two(), u, "Raise two fingers with your hand upright, flat to the camera and still, for half a second."),
+        Gesture::ThumbsUp => held(h3::thumbs_up(), u, "A thumbs up, held still for a moment."),
+        Gesture::ThumbsDown => held(h3::thumbs_down(), u, "A thumbs down, held still for a moment."),
         Gesture::BothPalms => {
             let rise = 0.12 * (1.0 - ramp(u, 0.0, 0.18));
-            let mut lines = bones(&shape("timrp"), (0.28, 0.62 + rise), SIZE * 0.8);
-            lines.extend(bones(&shape("timrp"), (0.72, 0.62 + rise), SIZE * 0.8));
-            Demo { lines: if u < 0.9 { lines } else { vec![] }, faint: vec![], caption: "Both open hands up together for a moment.".into() }
+            let hands = vec![left_hand(&h3::palm(), (0.27, 0.6 + rise), SIZE * 0.62), hand(&h3::palm(), (0.73, 0.6 + rise), SIZE * 0.62)];
+            Demo { hands: if u < 0.9 { hands } else { vec![] }, faint: vec![], caption: "Both open hands up together for a moment.".into() }
         }
         Gesture::Chin => {
-            let p = shape("i");
+            // The back of the hand towards you, finger up to the chin.
+            let spec = one().turned([(1, 180.0), (2, 12.0), (0, 0.0)]);
             let size = SIZE * 0.6;
-            let resting = (CHIN.0 - p[8].0 * size, CHIN.1 - p[8].1 * size);
+            let tip = hand(&spec, (0.0, 0.0), size).pts[8];
+            let resting = (CHIN.0 - tip.0, CHIN.1 - tip.1);
             let at = lerp((resting.0 + 0.15, resting.1 + 0.08), resting, ramp(u, 0.05, 0.25));
             let at = lerp(at, (resting.0 + 0.15, resting.1 + 0.08), ramp(u, 0.8, 0.95));
-            Demo { lines: bones(&p, at, size), faint: simple_face(),
+            Demo { hands: vec![hand(&spec, at, size)], faint: simple_face(),
                    caption: "Touch one finger to your chin and talk. Take it away when you're done.".into() }
         }
-        Gesture::Custom(_) => Demo { lines: vec![], faint: vec![], caption: "Your own gesture.".into() },
+        Gesture::Custom(_) => Demo { hands: vec![], faint: vec![], caption: "Your own gesture.".into() },
     }
 }
 
@@ -143,46 +125,62 @@ pub fn basic(b: Basic, t: f32) -> Demo {
     let u = (t % LOOP) / LOOP;
     let at = (0.5, 0.62);
     match b {
-        Basic::TurnOn => held(shape("timrp"), u, "Raise your hand, fingers up, thumb out or alongside, and hold it still for half a second."),
+        Basic::TurnOn => held(h3::palm(), u, "Raise your hand, fingers up, thumb out or alongside, and hold it still for half a second."),
         Basic::TurnOff => {
-            let p = blend(&shape("timrp"), &shape(""), ramp(u, 0.35, 0.55));
-            Demo { lines: if u < 0.9 { bones(&p, at, SIZE) } else { vec![] }, faint: vec![], caption: "Show an open hand, then curl it into a fist.".into() }
+            let p = hand_between(&h3::palm(), &h3::fist(), ramp(u, 0.35, 0.55), at, SIZE);
+            Demo { hands: if u < 0.9 { vec![p] } else { vec![] }, faint: vec![], caption: "Show an open hand, then curl it into a fist.".into() }
         }
         Basic::Cursor => {
             let a = std::f32::consts::TAU * ramp(u, 0.15, 0.85);
             let here = (at.0 + 0.12 * a.sin(), at.1 - 0.06 * (1.0 - a.cos()));
-            Demo { lines: bones(&pinch(0.0), here, SIZE), faint: vec![],
+            Demo { hands: vec![hand(&h3::pinch(), here, SIZE)], faint: vec![],
                    caption: "Pinch thumb and index together and move your hand. Let go to stop.".into() }
         }
         Basic::Click(f) => {
-            let (p, caption) = match f {
-                ClickFinger::Touch => (pinch(ramp(u, 0.35, 0.45) - ramp(u, 0.6, 0.7)),
+            let touch = ramp(u, 0.35, 0.45) - ramp(u, 0.6, 0.7);
+            let pinch = h3::pinch();
+            let (to, caption) = match f {
+                // The little finger folds in to where thumb and index meet.
+                ClickFinger::Touch => (pinch.with_finger(3, [85.0, 80.0, 50.0]).with_finger(2, [40.0, 45.0, 25.0]),
                                        "While pinching, touch your little finger to the pinch.".to_string()),
-                ClickFinger::Off => (pinch(0.0), "Clicking while pinching is off.".to_string()),
+                ClickFinger::Off => (pinch, "Clicking while pinching is off.".to_string()),
                 f => {
                     let finger = match f { ClickFinger::Middle => 1, ClickFinger::Ring => 2, _ => 3 };
-                    let (up, down) = (pinch(0.0), shape(""));
-                    let bend = ramp(u, 0.35, 0.42) - ramp(u, 0.48, 0.55);
-                    let mut p = up;
-                    for k in 0..4 { let i = 5 + 4 * finger + k; p[i] = lerp(up[i], down[i], bend) }
-                    (p, format!("While pinching, flick your {} finger down and back up, quickly.", f.name().trim_start_matches("Flick ").to_lowercase()))
+                    (pinch.with_finger(finger, h3::CURLED),
+                     format!("While pinching, flick your {} finger down and back up, quickly.", f.name().trim_start_matches("Flick ").to_lowercase()))
                 }
             };
-            Demo { lines: bones(&p, at, SIZE), faint: vec![], caption }
+            let quick = if matches!(f, ClickFinger::Touch | ClickFinger::Off) { touch } else { ramp(u, 0.35, 0.42) - ramp(u, 0.48, 0.55) };
+            Demo { hands: vec![hand_between(&pinch, &to, quick, at, SIZE)], faint: vec![], caption }
         }
         Basic::RightClick => {
-            let mut p = pinch(0.0);
             // The middle finger bends down onto where thumb and index meet.
             let bend = ramp(u, 0.35, 0.45) - ramp(u, 0.6, 0.7);
-            let onto = [(-0.12, -0.46), (-0.3, -0.75), (-0.5, -0.78), (-0.62, -0.7)];
-            for k in 0..4 { p[9 + k] = lerp(p[9 + k], onto[k], bend) }
-            Demo { lines: bones(&p, at, SIZE), faint: vec![], caption: "While pinching, touch your middle finger to the pinch to right click.".into() }
+            let to = h3::pinch().with_finger(1, [65.0, 70.0, 35.0]);
+            Demo { hands: vec![hand_between(&h3::pinch(), &to, bend, at, SIZE)], faint: vec![], caption: "While pinching, touch your middle finger to the pinch to right click.".into() }
+        }
+        Basic::Scroll(style) => {
+            let caption = style.how().to_string();
+            let (spec, lift) = match style {
+                // Seen from the side: pointing at the screen (the line), then tilting up and holding, then down.
+                ScrollWith::Point => {
+                    let tilt = 30.0 * (ramp(u, 0.15, 0.3) - ramp(u, 0.45, 0.55) - ramp(u, 0.6, 0.75));
+                    let spec = one().turned([(0, 90.0 - tilt), (1, -80.0), (2, 0.0)]);
+                    let screen = vec![vec![(0.1, 0.25), (0.1, 0.75)]];
+                    return Demo { hands: vec![hand(&spec, (0.5, 0.6), SIZE).centred((0.58, 0.5))], faint: screen, caption };
+                }
+                ScrollWith::TwoFingers => (two(), ramp(u, 0.1, 0.4) - ramp(u, 0.55, 0.85)),
+                // Up and hold, back to the middle, down and hold.
+                ScrollWith::OneFinger => (one(), ramp(u, 0.15, 0.3) - ramp(u, 0.45, 0.55) - ramp(u, 0.6, 0.75)),
+                _ => (h3::bunch(), ramp(u, 0.15, 0.3) - ramp(u, 0.45, 0.55) - ramp(u, 0.6, 0.75)),
+            };
+            let here = (at.0, at.1 - 0.1 * lift);
+            Demo { hands: vec![hand(&spec, here, SIZE)], faint: vec![], caption }
         }
         Basic::TwoHands => {
             let apart = 0.1 + 0.12 * ramp(u, 0.25, 0.7);
-            let mut lines = bones(&pinch(0.0), (0.5 - apart - 0.06, 0.62), SIZE * 0.75);
-            lines.extend(bones(&pinch(0.0), (0.5 + apart + 0.06, 0.62), SIZE * 0.75));
-            Demo { lines, faint: vec![], caption: "Pinch with both hands. Pull apart or push together to zoom; move both together to drag.".into() }
+            let hands = vec![left_hand(&h3::pinch(), (0.5 - apart - 0.08, 0.6), SIZE * 0.62), hand(&h3::pinch(), (0.5 + apart + 0.08, 0.6), SIZE * 0.62)];
+            Demo { hands, faint: vec![], caption: "Pinch with both hands. Pull apart or push together to zoom; move both together to drag.".into() }
         }
     }
 }
@@ -190,7 +188,7 @@ pub fn basic(b: Basic, t: f32) -> Demo {
 /// Replays your recording: its first try, in its usual hand shape.
 fn custom(c: &Custom, u: f32) -> Demo {
     let mut caption = format!("\"{}\", as you recorded it.", c.name);
-    let Some(sample) = c.samples.first() else { return Demo { lines: vec![], faint: vec![], caption } };
+    let Some(sample) = c.samples.first() else { return Demo { hands: vec![], faint: vec![], caption } };
     let as_shape = |v: &[f32]| -> Option<Shape> {
         (v.len() >= 42).then(|| std::array::from_fn(|i| (v[2 * i], v[2 * i + 1])))
     };
@@ -204,28 +202,27 @@ fn custom(c: &Custom, u: f32) -> Demo {
             let step = |k: usize| (sample[2 * k.min(steps - 1)], sample[2 * k.min(steps - 1) + 1]);
             let path = lerp(step(i), step(i + 1), frac);
             let at = (0.5 + path.0 * size, 0.55 + path.1 * size);
-            let hand = as_shape(&c.shape).unwrap_or_else(|| shape("timrp"));
             let trail: Vec<Point> = (0..steps).map(|k| { let p = step(k); (0.5 + p.0 * size, 0.55 + p.1 * size) }).collect();
-            Demo { lines: if u < 0.9 { bones(&hand, at, size) } else { vec![] }, faint: vec![trail], caption }
+            let drawn = match as_shape(&c.shape) { Some(p) => flat(&p, at, size), None => hand(&h3::palm(), at, size) };
+            Demo { hands: if u < 0.9 { vec![drawn] } else { vec![] }, faint: vec![trail], caption }
         }
-        (Kind::Hold, Parts::OneHand) => held(as_shape(sample).unwrap_or_else(|| shape("timrp")), u, &caption),
+        (Kind::Hold, Parts::OneHand) => match as_shape(sample) { Some(p) => held_flat(p, u, &caption), None => held(h3::palm(), u, &caption) },
         (Kind::Hold, Parts::TwoHands) => {
             let (a, b) = (as_shape(sample), sample.get(42..).and_then(as_shape));
             let gap = sample.get(84).copied().unwrap_or(2.0).clamp(1.0, 3.0) * size / 2.0;
-            let mut lines = a.map(|a| bones(&a, (0.5 - gap, 0.6), size)).unwrap_or_default();
-            lines.extend(b.map(|b| bones(&b, (0.5 + gap, 0.6), size)).unwrap_or_default());
-            Demo { lines: if u < 0.9 { lines } else { vec![] }, faint: vec![], caption }
+            let hands: Vec<Solid> = [a.map(|a| flat(&a, (0.5 - gap, 0.6), size)), b.map(|b| flat(&b, (0.5 + gap, 0.6), size))].into_iter().flatten().collect();
+            Demo { hands: if u < 0.9 { hands } else { vec![] }, faint: vec![], caption }
         }
         (Kind::Hold, Parts::HandAndFace) => {
-            let hand = as_shape(sample).unwrap_or_else(|| shape("i"));
             // Where the hand was, in face heights from the nose; the drawn face is 0.46 tall.
             let (dx, dy) = (sample.get(42).copied().unwrap_or(0.0), sample.get(43).copied().unwrap_or(0.5));
             let at = (0.5 + dx * 0.46, 0.4 + dy * 0.46);
-            Demo { lines: if u < 0.9 { bones(&hand, at, size * 0.8) } else { vec![] }, faint: simple_face(), caption }
+            let drawn = match as_shape(sample) { Some(p) => flat(&p, at, size * 0.8), None => hand(&one(), at, size * 0.8) };
+            Demo { hands: if u < 0.9 { vec![drawn] } else { vec![] }, faint: simple_face(), caption }
         }
         _ => {
             caption.push_str(" Watch the face in the preview while you do it.");
-            Demo { lines: vec![], faint: simple_face(), caption }
+            Demo { hands: vec![], faint: simple_face(), caption }
         }
     }
 }

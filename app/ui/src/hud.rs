@@ -2,6 +2,7 @@
 use crate::engine::Engine;
 use gesture_core::controller::State;
 use gesture_core::demo::Demo;
+use gesture_core::hand3d::{Mark, Solid};
 use gesture_core::poses::{BONES, Face, Hand, Point, Scene};
 use gpui::{prelude::*, *};
 use objc2_app_kit::{NSView, NSWindowCollectionBehavior};
@@ -64,6 +65,55 @@ fn stroke(window: &mut Window, b: Bounds<Pixels>, shapes: &Shapes) {
     }
 }
 
+/// A hand drawn as a shape: a filled palm, and each finger a thick rounded line with a dark edge,
+/// nearer parts over farther ones.
+fn solid(window: &mut Window, b: Bounds<Pixels>, hand: &Solid, color: Hsla) {
+    let at = |p: &Point| point(b.origin.x + b.size.width * p.0, b.origin.y + b.size.height * p.1);
+    let edge: Hsla = rgb(crate::style::INK).into();
+    let palm_fill = hsla(color.h, color.s * 0.45, 0.22, 1.0);
+    let dot = |window: &mut Window, c: &Point, r: Pixels, fill: Hsla| {
+        let mut path = PathBuilder::fill();
+        let centre = at(c);
+        for k in 0..=16 {
+            let a = std::f32::consts::TAU * k as f32 / 16.0;
+            let q = point(centre.x + r * a.cos(), centre.y + r * a.sin());
+            if k == 0 { path.move_to(q) } else { path.line_to(q) }
+        }
+        if let Ok(p) = path.build() { window.paint_path(p, fill) }
+    };
+    let line = |window: &mut Window, pts: &[Point], w: Pixels, fill: Hsla| {
+        let mut path = PathBuilder::stroke(w);
+        path.move_to(at(&pts[0]));
+        for p in &pts[1..] { path.line_to(at(p)) }
+        if let Ok(p) = path.build() { window.paint_path(p, fill) }
+        // Rounded ends and joints.
+        for p in pts { dot(window, p, w / 2.0, fill) }
+    };
+    let width = b.size.width.min(b.size.height);
+    for mark in hand.marks() {
+        match mark {
+            Mark::Palm(pts) => {
+                let mut path = PathBuilder::fill();
+                path.move_to(at(&pts[0]));
+                for p in &pts[1..] { path.line_to(at(p)) }
+                path.close();
+                if let Ok(p) = path.build() { window.paint_path(p, palm_fill) }
+                let mut outline = pts.clone();
+                outline.push(pts[0]);
+                let mut path = PathBuilder::stroke(px(1.5));
+                path.move_to(at(&outline[0]));
+                for p in &outline[1..] { path.line_to(at(p)) }
+                if let Ok(p) = path.build() { window.paint_path(p, color) }
+            }
+            Mark::Finger(pts, w, near) => {
+                let w = width * w;
+                line(window, &pts, w + px(3.0), edge);
+                line(window, &pts, w, if near > 0.5 { color } else { hsla(color.h, color.s, color.l * 0.82, 1.0) });
+            }
+        }
+    }
+}
+
 /// A looping line-drawing of how to do something, in a square, with its sentence underneath.
 pub fn demonstration(make: impl Fn(f32) -> Demo + 'static, color: Hsla, side: f32) -> impl IntoElement {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -76,7 +126,8 @@ pub fn demonstration(make: impl Fn(f32) -> Demo + 'static, color: Hsla, side: f3
                 // A square in the middle of the box, so hands keep their shape.
                 let side = b.size.width.min(b.size.height);
                 let square = Bounds { origin: point(b.origin.x + (b.size.width - side) / 2.0, b.origin.y + (b.size.height - side) / 2.0), size: size(side, side) };
-                stroke(window, square, &vec![(d.faint, hsla(0.0, 0.0, 1.0, 0.35), 1.5), (d.lines, color, 2.0)]);
+                stroke(window, square, &vec![(d.faint, hsla(0.0, 0.0, 1.0, 0.35), 1.5)]);
+                for h in &d.hands { solid(window, square, h, color) }
                 window.request_animation_frame();
             }).size_full()))
         .child(div().flex_1().min_w_0().text_sm().child(caption))
@@ -134,6 +185,7 @@ fn let_clicks_through(window: &Window) {
 impl Render for Hud {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let engine = self.engine.read(cx);
+        if !engine.ctl.config.show_panel && !engine.ctl.showing_help() { return div() }
         let Some(v) = engine.view() else { return div() };
         let color = state_color(v.state);
         let pose = seeing(&engine.scene);

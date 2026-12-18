@@ -200,7 +200,7 @@ impl Engine {
             return;
         }
         for event in self.ctl.rec.update(&self.scene, now) {
-            let small = matches!(event, Event::Move(..) | Event::Scroll(_));
+            let small = matches!(event, Event::Move(..) | Event::Scroll(_) | Event::ScrollBy(_));
             if !matches!(event, Event::Move(..) | Event::End(_)) { self.last = Some((event, Instant::now())) }
             if self.replay.is_some() && !small { eprintln!("replay {now:.1}s: {event:?} in {}", self.front) }
             if matches!(self.mode, Mode::Normal) {
@@ -242,6 +242,12 @@ impl Engine {
         self.last = None;
         self.choose_gestures();
         cx.emit(Changed);
+        cx.notify();
+    }
+    /// For the tutorial: on, or waiting to be turned on.
+    pub fn set_awake(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.ctl.rec.awake = on;
+        self.last = None;
         cx.notify();
     }
     /// Which gestures to look for, given the app in front and what we're doing.

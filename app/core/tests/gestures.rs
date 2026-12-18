@@ -5,8 +5,11 @@ const BRAVE: &str = "com.brave.Browser";
 
 /// A drawn upright hand. `fingers` lists the raised ones: t, i, m, r, p.
 #[derive(Clone, Copy)]
-struct H { fingers: &'static str, x: f32, y: f32, size: f32, pinch: bool, thumb: bool, /** upside down */ down: bool, /** pinky tip on the pinch */ touch: bool, /** middle tip on the pinch */ middle: bool }
-const PALM: H = H { fingers: "timrp", x: 0.5, y: 0.6, size: 0.2, pinch: false, thumb: false, down: false, touch: false, middle: false };
+struct H { fingers: &'static str, x: f32, y: f32, size: f32, pinch: bool, thumb: bool, /** upside down */ down: bool, /** pinky tip on the pinch */ touch: bool, /** middle tip on the pinch */ middle: bool, /** every fingertip on the thumb */ bunch: bool, /** palm to the floor, fingers towards the camera */ level: bool, /** index pointing at the camera, leaning this far (down positive), the rest curled */ point: Option<f32> }
+const PALM: H = H { fingers: "timrp", x: 0.5, y: 0.6, size: 0.2, pinch: false, thumb: false, down: false, touch: false, middle: false, bunch: false, level: false, point: None };
+const LEVEL: H = H { level: true, ..PALM };
+fn level_at(x: f32, y: f32) -> H { H { x, y, ..LEVEL } }
+const BUNCH: H = H { fingers: "", bunch: true, ..PALM };
 const PINCH: H = H { fingers: "mrp", pinch: true, ..PALM };
 const FIST: H = H { fingers: "", ..PALM };
 const THUMB: H = H { fingers: "", thumb: true, ..PALM };
@@ -30,8 +33,24 @@ impl H {
             if self.touch { p[19] = (-0.3, -0.6); p[20] = (-0.6, -0.72) }
             if self.middle { p[11] = (-0.4, -0.8); p[12] = (-0.62, -0.7) }
         }
+        if self.bunch {
+            let tips = [(-0.2, -1.05), (-0.12, -1.1), (-0.05, -1.08), (0.02, -1.02)];
+            for (n, tip) in tips.into_iter().enumerate() {
+                let k = 5 + 4 * n;
+                (p[k + 1], p[k + 2], p[k + 3]) = ((p[k].0, -0.75), ((p[k].0 + tip.0) / 2.0, -0.95), tip);
+            }
+            p[1..5].copy_from_slice(&[(-0.3, 0.3), (-0.45, 0.0), (-0.35, -0.5), (-0.1, -1.0)]);
+        }
+        if self.point.is_some_and(f32::is_nan) {
+            // NAN is aimed straight at the camera: barely any finger shows, its tip just past the knuckle.
+            (p[6], p[7], p[8]) = ((-0.35, -0.55), (-0.4, -0.6), (-0.45, -0.62));
+        } else if let Some(lean) = self.point {
+            // Seen end on, the finger is short; it shows only by how far it leans.
+            (p[6], p[7], p[8]) = ((-0.5, -0.5 + 0.4 * lean), (-0.65, -0.5 + 0.7 * lean), (-0.75, -0.5 + lean));
+        }
+        if self.level { for q in &mut p { q.1 = 0.5 + 0.3 * (q.1 - 0.5) } }
         let flip = if self.down { -1.0 } else { 1.0 };
-        Hand::new(&p.map(|(x, y)| (1.0 - (self.x + x * self.size / ASPECT), self.y + flip * y * self.size)), ASPECT, false)
+        Hand::new(&p.map(|(x, y)| (1.0 - (self.x + x * self.size / ASPECT), self.y + flip * y * self.size)), ASPECT, Pose::None)
     }
 }
 
@@ -53,7 +72,10 @@ struct Player { face: Option<Face>, scene: Scene, c: Controller, now: f64, event
 
 impl Player {
     fn new() -> Player {
-        let mut c = Controller::new(Config::default());
+        // Finger counts keep their own gestures here; scrolling has its own tests.
+        let mut config = Config::default();
+        config.controls.scroll_with = ScrollWith::Off;
+        let mut c = Controller::new(config);
         c.set_front_app(GHOSTEX, "Ghostex");
         Player { face: Some(face(0.0)), scene: Scene::default(), c, now: 100.0, events: vec![], log: vec![], front: GHOSTEX.into() }
     }
@@ -101,11 +123,12 @@ impl Player {
     }
     fn hold(&mut self, seconds: f64, h: H) { for _ in 0..(seconds * 30.0).round() as i32 { self.step(Some(h)) } }
     fn gone(&mut self, seconds: f64) { for _ in 0..(seconds * 30.0).round() as i32 { self.step(None) } }
-    fn slide(&mut self, seconds: f64, a: (f32, f32), b: (f32, f32)) {
+    fn slide(&mut self, seconds: f64, a: (f32, f32), b: (f32, f32)) { self.slide_as(PALM, seconds, a, b) }
+    fn slide_as(&mut self, h: H, seconds: f64, a: (f32, f32), b: (f32, f32)) {
         let n = (seconds * 30.0).round() as i32;
         for k in 1..=n {
             let t = k as f32 / n as f32;
-            self.step(Some(at(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)));
+            self.step(Some(H { x: a.0 + (b.0 - a.0) * t, y: a.1 + (b.1 - a.1) * t, ..h }));
         }
     }
     fn dictate(&mut self) { self.hold(1.2, CHIN); self.hold(0.8, up("tp")) }
@@ -115,8 +138,9 @@ impl Player {
 #[test]
 fn poses_at_any_distance() {
     for size in [0.1, 0.2, 0.3] {
-        for (h, want) in [(PALM, Pose::Palm), (up("imrp"), Pose::Four), (up("imr"), Pose::Three), (up("im"), Pose::Two),
-                          (up("i"), Pose::One), (FIST, Pose::Fist), (THUMB, Pose::Thumb), (PINCH, Pose::Pinch)] {
+        // Three fingers isn't a gesture, and four (thumb tucked) is still an open hand.
+        for (h, want) in [(PALM, Pose::Palm), (up("imrp"), Pose::Palm), (up("imr"), Pose::None), (up("im"), Pose::Two),
+                          (up("i"), Pose::One), (FIST, Pose::Fist), (THUMB, Pose::Thumb), (PINCH, Pose::Pinch), (BUNCH, Pose::Bunch)] {
             assert_eq!(H { size, ..h }.hand().pose, want, "size {size}");
         }
     }
@@ -139,9 +163,11 @@ fn only_a_still_palm_wakes() {
 fn swipes_fire_once_and_ignore_the_return() {
     for (end, want) in [((0.25, 0.5), Gesture::SwipeLeft), ((0.75, 0.5), Gesture::SwipeRight),
                         ((0.5, 0.2), Gesture::SwipeUp), ((0.5, 0.8), Gesture::SwipeDown)] {
+        // Up and down are done with a level hand, palm to the floor.
+        let h = if end.0 == 0.5 { LEVEL } else { PALM };
         let mut p = Player::awake();
-        p.hold(0.5, at(0.5, 0.5)); p.slide(0.25, (0.5, 0.5), end); p.hold(0.25, at(end.0, end.1));
-        p.slide(0.3, end, (0.5, 0.5)); p.hold(0.3, at(0.5, 0.5));
+        p.hold(0.5, H { x: 0.5, y: 0.5, ..h }); p.slide_as(h, 0.25, (0.5, 0.5), end); p.hold(0.25, H { x: end.0, y: end.1, ..h });
+        p.slide_as(h, 0.3, end, (0.5, 0.5)); p.hold(0.3, H { x: 0.5, y: 0.5, ..h });
         assert_eq!(p.main_events().into_iter().filter(|e| !matches!(e, Event::End(_))).collect::<Vec<_>>(), [Event::Do(want)]);
     }
 }
@@ -527,8 +553,9 @@ fn both_palms_show_every_gesture() {
     let mut p = Player::awake();
     p.hold2(0.9, at(0.25, 0.6), at(0.75, 0.6));
     assert!(p.c.view().lines.iter().any(|l| l.0 == "Finger on chin: dictate while held"), "{:?}", p.c.view().lines);
+    assert!(p.c.showing_help(), "a hidden panel appears for this");
     p.gone(5.0);
-    assert!(p.c.view().lines.len() <= 5);
+    assert!(p.c.view().lines.len() <= 5 && !p.c.showing_help());
     assert_eq!(p.log, []);
 }
 
@@ -641,15 +668,10 @@ fn return_only_goes_to_the_app_that_got_the_paste() {
 #[test]
 fn gestures_follow_the_app_in_front() {
     let mut p = Player::awake();
-    p.hold(0.5, at(0.5, 0.5)); p.slide(0.25, (0.5, 0.5), (0.5, 0.8)); p.hold(0.4, at(0.5, 0.8));
+    p.hold(0.5, level_at(0.5, 0.5)); p.slide_as(LEVEL, 0.25, (0.5, 0.5), (0.5, 0.8)); p.hold(0.4, level_at(0.5, 0.8));
     assert_eq!(p.log, [Effect::OpenApp(BRAVE.into())]);
     p.hold(1.2, PALM); p.slide(0.25, (0.5, 0.6), (0.8, 0.6)); p.hold(0.3, at(0.8, 0.6)); p.hold(0.7, up("i"));
     assert_eq!(p.keys(), ["ctrl+tab", "cmd+l"]);
-    p.hold(0.6, H { y: 0.6, ..up("im") });
-    let before = p.log.len();
-    p.hold(0.5, H { y: 0.8, ..up("im") });
-    assert_eq!(p.log[before], Effect::PointAtFrontWindow);
-    assert!(p.log.len() > before + 3 && p.log[before + 1..].iter().all(|e| matches!(e, Effect::Scroll(v) if *v < 0.0)));
     // An app with no setup of its own still gets the shared gestures, and nothing else.
     p.front("com.apple.mail"); p.log.clear(); p.hold(0.7, up("imr"));
     assert_eq!(p.log, []);
@@ -665,7 +687,7 @@ fn config_round_trips_and_rejects_mistakes() {
     assert_eq!(c.action(BRAVE, Gesture::SwipeUp), None);
     assert!(c.action("COM.BRAVE.browser", Gesture::SwipeDown).is_some());
     assert_eq!(Config::parse("").unwrap(), Config::default());
-    for bad in ["[everywhere]\n\"swipe up\" = \"scroll\"", "[everywhere]\n\"swipe up\" = \"record\"", "[everywhere]\nwave = \"send\"",
+    for bad in ["[everywhere]\n\"swipe up\" = \"record\"", "[everywhere]\nwave = \"send\"",
                 "[everywhere]\n\"thumbs up\" = \"keys cmd+banana\"", "[everywhere]\n\"thumbs up\" = \"dance\""] {
         assert!(Config::parse(bad).is_err(), "{bad}");
     }
@@ -675,8 +697,8 @@ fn config_round_trips_and_rejects_mistakes() {
 fn steps_read_back_as_written() {
     let a = Action::parse_steps("keys cmd+k; type general, please; keys return").unwrap();
     assert_eq!(a.to_string(), "keys cmd+k; type general, please; keys return");
-    assert_eq!(Action::parse_steps(" scroll ").unwrap(), Action::Scroll);
-    assert!(Action::parse_steps("keys cmd+k; scroll").is_err() && Action::parse_steps(" ; ").is_err());
+    assert_eq!(Action::parse_steps(" show gestures ").unwrap(), Action::Help);
+    assert!(Action::parse_steps("keys cmd+k; show gestures").is_err() && Action::parse_steps(" ; ").is_err());
 }
 
 #[test]
@@ -739,15 +761,17 @@ fn every_gesture_has_a_demonstration_that_fits() {
     use gesture_core::demo::{self, Basic, LOOP};
     let all = [Gesture::SwipeLeft, Gesture::SwipeRight, Gesture::SwipeUp, Gesture::SwipeDown, Gesture::One, Gesture::Two,
                Gesture::ThumbsUp, Gesture::ThumbsDown, Gesture::Chin, Gesture::BothPalms];
-    let basics = [Basic::TurnOn, Basic::TurnOff, Basic::Cursor, Basic::Click(ClickFinger::Touch), Basic::Click(ClickFinger::Ring), Basic::RightClick, Basic::TwoHands];
+    let basics = [Basic::TurnOn, Basic::TurnOff, Basic::Cursor, Basic::Click(ClickFinger::Touch), Basic::Click(ClickFinger::Ring), Basic::RightClick, Basic::TwoHands,
+                  Basic::Scroll(ScrollWith::Point), Basic::Scroll(ScrollWith::TwoFingers), Basic::Scroll(ScrollWith::OneFinger), Basic::Scroll(ScrollWith::Fingertips)];
     let shows = all.iter().map(|g| Box::new(move |t| demo::gesture(*g, None, t)) as Box<dyn Fn(f32) -> demo::Demo>)
         .chain(basics.iter().map(|b| Box::new(move |t| demo::basic(*b, t)) as Box<dyn Fn(f32) -> demo::Demo>));
     for show in shows {
         let d = show(0.4 * LOOP);
-        assert!(!d.caption.is_empty() && !d.lines.is_empty(), "{}", d.caption);
+        assert!(!d.caption.is_empty() && !d.hands.is_empty(), "{}", d.caption);
         for k in 0..20 {
             let d = show(LOOP * k as f32 / 20.0);
-            assert!(d.lines.iter().chain(&d.faint).flatten().all(|p| (0.0..=1.0).contains(&p.0) && (0.0..=1.0).contains(&p.1)), "{}", d.caption);
+            let inside = |p: &(f32, f32)| (0.02..=0.98).contains(&p.0) && (0.02..=0.98).contains(&p.1);
+            assert!(d.hands.iter().flat_map(|h| h.pts.iter()).chain(d.faint.iter().flatten()).all(inside), "{} at {k}", d.caption);
         }
     }
 }
@@ -848,3 +872,167 @@ fn nearly_doing_your_gesture_says_so() {
     assert!(p.events.contains(&Event::NearMiss(Gesture::Custom(1), Miss::Close)), "{:?}", p.main_events());
     assert!(!p.events.contains(&Event::Do(Gesture::Custom(1))));
 }
+
+fn scrolling(style: ScrollWith) -> Player {
+    let mut p = Player::awake();
+    p.c.config.controls.scroll_with = style;
+    p.c.set_front_app(BRAVE, "Brave");
+    p
+}
+fn scrolled(p: &Player, from: usize) -> f32 {
+    p.log[from..].iter().map(|e| if let Effect::Scroll(v) = e { *v } else { 0.0 }).sum()
+}
+fn did_anything(p: &Player) -> bool { p.events.iter().any(|e| matches!(e, Event::Do(_) | Event::Click(_) | Event::RightClick | Event::Grab)) }
+
+#[test]
+fn joystick_styles_scroll_in_every_app() {
+    for (style, h) in [(ScrollWith::Fingertips, BUNCH), (ScrollWith::OneFinger, H { x: 0.25, ..up("i") })] {
+        for app in [BRAVE, "com.apple.mail"] {
+            let mut p = scrolling(style);
+            p.front(app);
+            p.hold(0.6, H { x: 0.25, y: 0.6, ..h });
+            assert!(!p.log.iter().any(|e| matches!(e, Effect::Scroll(_))), "nothing until the hand moves");
+            let before = p.log.len();
+            p.hold(0.5, H { x: 0.25, y: 0.8, ..h });
+            assert_eq!(p.log[before], Effect::PointAtFrontWindow);
+            assert!(p.log.len() > before + 3 && p.log[before + 1..].iter().all(|e| matches!(e, Effect::Scroll(v) if *v < 0.0)));
+            let before = p.log.len();
+            p.hold(0.5, H { x: 0.25, y: 0.4, ..h });
+            assert!(scrolled(&p, before) > 0.0);
+            assert!(!did_anything(&p), "{style:?} {:?}", p.events);
+        }
+    }
+}
+
+#[test]
+fn two_fingers_drag_the_page_both_ways() {
+    let mut p = scrolling(ScrollWith::TwoFingers);
+    p.hold(0.5, H { x: 0.25, y: 0.6, ..H { x: 0.25, ..up("im") } });
+    assert!(!p.log.iter().any(|e| matches!(e, Effect::Scroll(_))), "holding still is no scrolling, and no gesture");
+    let before = p.log.len();
+    p.slide_as(H { x: 0.25, ..up("im") }, 0.4, (0.25, 0.6), (0.25, 0.4));
+    let up_by = scrolled(&p, before);
+    assert!(up_by < -50.0, "hand up scrolls down, like a phone: {up_by}");
+    let before = p.log.len();
+    p.slide_as(H { x: 0.25, ..up("im") }, 0.4, (0.25, 0.4), (0.25, 0.6)); p.hold(0.3, H { x: 0.25, y: 0.6, ..H { x: 0.25, ..up("im") } });
+    assert!(scrolled(&p, before) > 50.0);
+    assert!(!did_anything(&p), "{:?}", p.events);
+}
+
+fn pointing(lean: f32) -> H { H { x: 0.25, fingers: "", point: Some(lean), ..PALM } }
+
+#[test]
+fn pointing_at_the_screen_holds_and_tilting_scrolls() {
+    let mut p = scrolling(ScrollWith::Point);
+    // Straight at the screen: still.
+    p.hold(1.0, pointing(0.0));
+    assert!(!p.log.iter().any(|e| matches!(e, Effect::Scroll(_))), "{:?}", p.log);
+    // Tilted up scrolls up, steadily, for as long as it's held; farther is faster.
+    let before = p.log.len();
+    p.hold(1.0, pointing(-0.5));
+    let gentle = scrolled(&p, before);
+    assert!(gentle > 0.0, "{gentle}");
+    let before = p.log.len();
+    p.hold(1.0, pointing(-0.8));
+    assert!(scrolled(&p, before) > 2.0 * gentle, "{} vs {gentle}", scrolled(&p, before));
+    // Back to the screen stops it; tilting down scrolls down.
+    p.hold(0.5, pointing(0.0));
+    let before = p.log.len();
+    p.hold(0.5, pointing(0.0));
+    assert_eq!(scrolled(&p, before), 0.0);
+    let before = p.log.len();
+    p.hold(1.0, pointing(0.9));
+    assert!(scrolled(&p, before) < 0.0);
+    assert!(!did_anything(&p), "{:?}", p.events);
+    // Aimed straight at the camera, the finger is too short to read: it stops rather than jumps.
+    let before = p.log.len();
+    p.hold(1.0, H { point: Some(f32::NAN), ..pointing(0.0) });
+    assert!(scrolled(&p, before).abs() < 30.0, "{}", scrolled(&p, before));
+    p.hold(1.0, pointing(-0.8));
+    // A fist isn't pointing.
+    let before = p.log.len();
+    p.hold(1.0, H { x: 0.25, ..FIST });
+    assert!(scrolled(&p, before).abs() < 30.0, "only the last of the lean eases off: {}", scrolled(&p, before));
+}
+
+#[test]
+fn point_speed_has_a_still_middle() {
+    use gesture_core::recognizer::point_speed;
+    assert_eq!(point_speed(0.0), None);
+    assert_eq!(point_speed(-0.2), None);
+    assert!(point_speed(-0.4).unwrap() > 0.0 && point_speed(0.4).unwrap() < 0.0);
+    assert!(point_speed(-0.8).unwrap() > point_speed(-0.5).unwrap());
+    assert!(point_speed(5.0).unwrap() >= -1.6 * 1.4f32.powf(1.5) - 1e-4);
+}
+
+#[test]
+fn scrolling_can_be_switched_off_and_old_scroll_settings_go() {
+    let mut p = scrolling(ScrollWith::Off);
+    p.hold(0.6, H { x: 0.25, y: 0.6, ..BUNCH }); p.hold(0.5, H { x: 0.25, y: 0.8, ..BUNCH });
+    p.hold(0.8, H { x: 0.25, ..up("i") }); p.slide_as(H { x: 0.25, ..up("i") }, 0.1, (0.25, 0.6), (0.25, 0.45));
+    assert!(!p.log.iter().any(|e| matches!(e, Effect::Scroll(_))));
+    assert_eq!(p.keys(), ["cmd+l"], "one finger does its own thing again");
+    let c = Config::parse("[everywhere]\n\"two fingers\" = \"scroll\"\n\"one finger\" = \"keys cmd+k\"").unwrap();
+    assert_eq!(c.everywhere.get(&Gesture::Two), None);
+    assert_eq!(c.everywhere.get(&Gesture::One), Some(&Action::Keys("cmd+k".into())));
+}
+
+#[test]
+fn clicking_while_pinching_never_turns_into_scrolling() {
+    let mut p = Player::awake();
+    p.hold(0.3, PINCH); p.slide(0.3, (0.5, 0.6), (0.6, 0.6));
+    p.hold(0.4, H { x: 0.6, ..PINCH });
+    p.hold(0.2, H { x: 0.6, touch: true, middle: true, ..PINCH });
+    assert!(p.scene.hand.as_ref().is_some_and(|h| h.pose == Pose::Pinch));
+    assert!(!p.main_events().iter().any(|e| matches!(e, Event::Scroll(_) | Event::Release)), "{:?}", p.main_events());
+}
+
+#[test]
+fn up_and_down_need_a_level_hand_and_left_and_right_an_upright_one() {
+    // An upright hand moved up or down and stopped is just moving.
+    for end in [(0.5, 0.2), (0.5, 0.8)] {
+        let mut p = Player::awake();
+        p.hold(0.5, at(0.5, 0.5)); p.slide(0.25, (0.5, 0.5), end); p.hold(0.5, at(end.0, end.1));
+        assert!(!p.events.iter().any(|e| matches!(e, Event::Do(_))), "{:?}", p.events);
+    }
+    // A level hand moved sideways isn't a swipe either.
+    let mut p = Player::awake();
+    p.hold(0.5, level_at(0.5, 0.5)); p.slide_as(LEVEL, 0.25, (0.5, 0.5), (0.8, 0.5)); p.hold(0.5, level_at(0.8, 0.5));
+    assert!(!p.events.iter().any(|e| matches!(e, Event::Do(_))), "{:?}", p.events);
+    // Starting low and leaving the bottom of the picture still swipes down, straight away.
+    let mut p = Player::awake();
+    p.hold(0.5, level_at(0.5, 0.72)); p.slide_as(LEVEL, 0.2, (0.5, 0.72), (0.5, 0.92)); p.gone(0.5);
+    assert_eq!(p.main_events(), [Event::Do(Gesture::SwipeDown)]);
+}
+
+#[test]
+fn tips_only_when_coaching_is_on() {
+    for coach in [false, true] {
+        let mut p = Player::awake();
+        p.c.config.coach = coach;
+        // A sweep that stops well short of a swipe.
+        p.hold(0.5, at(0.5, 0.5)); p.slide(0.2, (0.5, 0.5), (0.62, 0.5)); p.hold(0.5, at(0.62, 0.5));
+        assert!(p.events.iter().any(|e| matches!(e, Event::NearMiss(..))), "still noticed");
+        assert_eq!(p.c.view().message.starts_with("Almost"), coach, "{}", p.c.view().message);
+    }
+}
+
+#[test]
+fn the_tutorial_follows_your_setup() {
+    use gesture_core::tutorial::{Step, steps};
+    let mut c = Config::default();
+    let all = steps(&c);
+    assert_eq!(all.first(), Some(&Step::TurnOn));
+    assert_eq!(all.last(), Some(&Step::TurnOff));
+    assert!(all.contains(&Step::Scroll) && all.contains(&Step::Gesture(Gesture::SwipeDown)));
+    c.controls.scroll_with = ScrollWith::Off;
+    c.controls.right_click = false;
+    c.tweaks.insert(Gesture::ThumbsDown, Tweak { off: true, ..Tweak::default() });
+    let fewer = steps(&c);
+    assert!(!fewer.contains(&Step::Scroll) && !fewer.contains(&Step::RightClick) && !fewer.contains(&Step::Gesture(Gesture::ThumbsDown)));
+    assert!(Step::Gesture(Gesture::SwipeLeft).done_by(&Event::Do(Gesture::SwipeLeft)));
+    assert!(!Step::Gesture(Gesture::SwipeLeft).done_by(&Event::Do(Gesture::SwipeRight)));
+    assert!(Step::Scroll.done_by(&Event::ScrollBy(0.1)) && Step::TurnOn.done_by(&Event::Wake));
+    for s in all { assert!(!s.demo(&c, 0.5).caption.is_empty(), "{s:?}") }
+}
+

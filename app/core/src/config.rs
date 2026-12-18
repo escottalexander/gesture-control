@@ -36,19 +36,14 @@ impl Gesture {
     pub fn is_swipe(self) -> bool {
         matches!(self, Gesture::SwipeLeft | Gesture::SwipeRight | Gesture::SwipeUp | Gesture::SwipeDown)
     }
-    /// Scrolling needs a pose you can hold while moving.
-    pub fn can_scroll(self) -> bool {
-        matches!(self, Gesture::One | Gesture::Two)
-    }
 }
 
-/// Written in the file as short text such as "keys cmd+k", "scroll" or "open com.apple.Safari".
+/// Written in the file as short text such as "keys cmd+k", "type hello" or "open com.apple.Safari".
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Nothing,
     Keys(String),
     Type(String),
-    Scroll,
     /// Press Return, to send what Hex pasted.
     Confirm,
     OpenApp(String),
@@ -73,7 +68,7 @@ pub enum Action {
 impl Action {
     /// Only makes sense for something you can keep doing, so not for swipes or movements.
     pub fn needs_holding(&self) -> bool { matches!(self, Action::Record) }
-    fn is_single(&self) -> bool { self.needs_holding() || matches!(self, Action::Scroll | Action::ToggleRecord | Action::Help) }
+    fn is_single(&self) -> bool { self.needs_holding() || matches!(self, Action::ToggleRecord | Action::Help) }
     /// The editor's one-line form for several steps: "keys cmd+k; type general; keys return".
     pub fn parse_steps(text: &str) -> Result<Action, String> {
         let steps = text.split(';').filter(|s| !s.trim().is_empty()).map(str::parse).collect::<Result<Vec<Action>, _>>()?;
@@ -92,7 +87,6 @@ impl fmt::Display for Action {
             Action::Nothing => write!(f, "nothing"),
             Action::Keys(k) => write!(f, "keys {k}"),
             Action::Type(t) => write!(f, "type {t}"),
-            Action::Scroll => write!(f, "scroll"),
             Action::Confirm => write!(f, "send"),
             Action::OpenApp(b) => write!(f, "open {b}"),
             Action::OpenUrl(u) => write!(f, "url {u}"),
@@ -119,7 +113,6 @@ impl FromStr for Action {
         let need = |what: &str| if rest.is_empty() { Err(format!("\"{s}\" needs {what}")) } else { Ok(rest.to_string()) };
         Ok(match (word, rest) {
             ("nothing", "") => Action::Nothing,
-            ("scroll", "") => Action::Scroll,
             ("send", "") => Action::Confirm,
             ("next", "session") => Action::NextSession,
             ("previous", "session") => Action::PreviousSession,
@@ -180,6 +173,31 @@ impl<'de> Deserialize<'de> for Gesture {
 }
 
 pub type Gestures = BTreeMap<Gesture, Action>;
+
+/// How you scroll. Styles that use a finger count take that gesture over, like the cursor's pinch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ScrollWith { Off, #[serde(alias = "flick")] Point, TwoFingers, OneFinger, Fingertips }
+impl ScrollWith {
+    pub const ALL: [ScrollWith; 5] = [ScrollWith::Point, ScrollWith::TwoFingers, ScrollWith::OneFinger, ScrollWith::Fingertips, ScrollWith::Off];
+    pub fn name(self) -> &'static str {
+        match self { ScrollWith::Off => "Off", ScrollWith::Point => "Point at the screen", ScrollWith::TwoFingers => "Drag two fingers",
+                     ScrollWith::OneFinger => "Hold a finger", ScrollWith::Fingertips => "Fingertips together" }
+    }
+    pub fn how(self) -> &'static str {
+        match self {
+            ScrollWith::Off => "Scrolling is off.",
+            ScrollWith::Point => "Point your index finger at the screen, angled a little to the side so it stands clear of your hand; that holds still. Tilt it up to scroll up, or down to scroll down; the farther you tilt, the faster. Aimed straight at the camera it can't be read, so nothing scrolls.",
+            ScrollWith::TwoFingers => "Like a trackpad: two fingers up, the page follows your hand up and down. Curl your fingers to move back without scrolling.",
+            ScrollWith::OneFinger => "Like a joystick: one finger up, then raise or lower your hand. The farther from where you started, the faster.",
+            ScrollWith::Fingertips => "All your fingertips together on your thumb, then raise or lower your hand. The farther from where you started, the faster.",
+        }
+    }
+    /// The finger count it takes over.
+    pub fn gesture(self) -> Option<Gesture> {
+        match self { ScrollWith::Point | ScrollWith::OneFinger => Some(Gesture::One), ScrollWith::TwoFingers => Some(Gesture::Two), _ => None }
+    }
+}
 
 /// How you click while holding the cursor: touch your little finger to the pinch, or flick a finger.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,6 +284,7 @@ pub struct Controls {
     pub two_hands: bool,
     /// Touching the middle finger to the pinch right clicks.
     pub right_click: bool,
+    pub scroll_with: ScrollWith,
     pub modifier: Modifier,
     /// Uses your face to cancel out the bounce of walking.
     pub steady_walk: bool,
@@ -274,7 +293,7 @@ pub struct Controls {
 }
 impl Default for Controls {
     fn default() -> Self {
-        Controls { turn_on: None, curl_off: true, cursor: None, two_hands: true, right_click: true, modifier: Modifier::Fist,
+        Controls { turn_on: None, curl_off: true, cursor: None, two_hands: true, right_click: true, scroll_with: ScrollWith::Point, modifier: Modifier::Fist,
                    steady_walk: true, steadiness: 0.5 }
     }
 }
@@ -305,6 +324,13 @@ pub struct Motion {
     /// Screen points the cursor moves per palm length.
     pub cursor_speed: f32,
 }
+impl Motion {
+    /// Palm lengths a swipe must travel. Up and down are shorter: a level hand is already
+    /// unmistakable, and your hand often starts low in the picture.
+    pub fn swipe_need(&self, g: Gesture) -> f32 {
+        if matches!(g, Gesture::SwipeUp | Gesture::SwipeDown) { 0.7 * self.swipe_distance } else { self.swipe_distance }
+    }
+}
 impl Default for Motion {
     fn default() -> Self {
         Motion { swipe_distance: 1.1, swipe_window: 0.4, swipe_cooldown: 1.0, scroll_deadzone: 0.25, scroll_speed: 1400.0, cursor_speed: 420.0 }
@@ -326,6 +352,10 @@ pub struct Config {
     pub hex_path: String,
     /// Ignore gestures while your head is turned away.
     pub pause_when_away: bool,
+    /// The floating panel in the corner of the screen. Hidden, it still shows every gesture when asked.
+    pub show_panel: bool,
+    /// Tips in the panel when a gesture nearly works.
+    pub coach: bool,
     pub click_finger: ClickFinger,
     pub controls: Controls,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -365,7 +395,7 @@ fn gestures(list: &[(Gesture, &str)]) -> Gestures {
 pub fn preset(bundle_id: &str) -> Option<AppProfile> {
     use Gesture::*;
     let browser = [(SwipeLeft, "keys ctrl+shift+tab"), (SwipeRight, "keys ctrl+tab"),
-                   (One, "keys cmd+l"), (Two, "scroll")];
+                   (One, "keys cmd+l")];
     let (name, list): (&str, &[(Gesture, &str)]) = match bundle_id {
         GHOSTEX => ("Ghostex", &[(SwipeLeft, "previous session"), (SwipeRight, "next session"), (One, "session 1"),
                                  (Two, "session 2")]),
@@ -373,7 +403,7 @@ pub fn preset(bundle_id: &str) -> Option<AppProfile> {
         "com.google.Chrome" => ("Chrome", &browser),
         "com.apple.Safari" => ("Safari", &browser),
         "com.tinyspeck.slackmacgap" => ("Slack", &[(SwipeLeft, "keys alt+shift+up"), (SwipeRight, "keys alt+shift+down"),
-                                                   (One, "keys cmd+k"), (Two, "scroll")]),
+                                                   (One, "keys cmd+k")]),
         _ => return None,
     };
     Some(AppProfile { name: name.into(), bundle_id: bundle_id.into(), gestures: gestures(list), modified: Gestures::new(), combos: vec![] })
@@ -392,6 +422,8 @@ impl Default for Config {
             timing: Timing::default(),
             motion: Motion::default(),
             pause_when_away: true,
+            show_panel: true,
+            coach: false,
             click_finger: ClickFinger::Touch,
             controls: Controls::default(),
             tweaks: BTreeMap::new(),
@@ -428,7 +460,7 @@ impl Config {
             .chain(self.combos.iter()).filter(|c| c.action != Action::Nothing).collect()
     }
     /// Turning on or moving the cursor, so it does nothing else.
-    pub fn is_control(&self, g: Gesture) -> bool { self.controls.turn_on == Some(g) || self.controls.cursor == Some(g) }
+    pub fn is_control(&self, g: Gesture) -> bool { [self.controls.turn_on, self.controls.cursor, self.controls.scroll_with.gesture()].contains(&Some(g)) }
     pub fn tweak(&self, g: Gesture) -> Tweak { self.tweaks.get(&g).cloned().unwrap_or_default() }
     pub fn custom(&self, id: u32) -> Option<&Custom> { self.custom.iter().find(|c| c.id == id) }
     /// Built-in gestures, then your own.
@@ -464,9 +496,6 @@ impl Config {
         c.version = c.version.max(VERSION);
         let all = c.apps.iter().flat_map(|a| [&a.gestures, &a.modified]).chain([&c.everywhere, &c.everywhere_modified]);
         for (g, a) in all.flatten() {
-            if *a == Action::Scroll && !g.can_scroll() {
-                return Err(format!("\"{}\" can't scroll; use one or two fingers", g.name()));
-            }
             if a.needs_holding() && g.is_swipe() { return Err(format!("\"{}\" is over too fast for \"{a}\"", g.name())) }
         }
         Ok(c)
@@ -497,8 +526,9 @@ impl Config {
     }
 }
 
-/// Gestures that were taken out. Older files drop whatever mentions them instead of failing to load.
-const RETIRED: [&str; 2] = ["three fingers", "four fingers"];
+/// Gestures and actions that were taken out. Older files drop whatever mentions them instead of
+/// failing to load. Scrolling is now fingertips together, everywhere.
+const RETIRED: [&str; 3] = ["three fingers", "four fingers", "scroll"];
 fn read_retiring<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String> {
     fn mentions(v: &toml::Value) -> bool {
         match v { toml::Value::String(s) => RETIRED.contains(&s.as_str()), toml::Value::Table(t) => t.values().any(mentions), _ => false }

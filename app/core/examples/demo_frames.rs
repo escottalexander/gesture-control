@@ -1,38 +1,33 @@
-//! Writes an SVG sheet of demonstration frames, to look at the drawings without the app.
-use gesture_core::config::{ClickFinger, Gesture};
+//! Writes every demonstration, a few moments of each, as marks for a drawing script to look at.
+//! cargo run -p gesture-core --example demo_frames -- out.txt   (one line per mark: name|kind|width|near|x y ...)
+use gesture_core::config::{ClickFinger, Gesture, ScrollWith};
 use gesture_core::demo::{self, Basic, Demo, LOOP};
+use gesture_core::hand3d::Mark;
 
 fn main() {
-    let rows: Vec<(&str, Box<dyn Fn(f32) -> Demo>)> = vec![
-        ("swipe left", Box::new(|t| demo::gesture(Gesture::SwipeLeft, None, t))),
-        ("two", Box::new(|t| demo::gesture(Gesture::Two, None, t))),
-        ("thumbs up", Box::new(|t| demo::gesture(Gesture::ThumbsUp, None, t))),
-        ("thumbs down", Box::new(|t| demo::gesture(Gesture::ThumbsDown, None, t))),
-        ("chin", Box::new(|t| demo::gesture(Gesture::Chin, None, t))),
-        ("turn off", Box::new(|t| demo::basic(Basic::TurnOff, t))),
-        ("touch click", Box::new(|t| demo::basic(Basic::Click(ClickFinger::Touch), t))),
-        ("ring flick", Box::new(|t| demo::basic(Basic::Click(ClickFinger::Ring), t))),
-
-    ];
-    let (cell, cols) = (120.0, 6);
-    let mut svg = format!("<svg xmlns='http://www.w3.org/2000/svg' width='{}' height='{}' style='background:#16161c'>",
-                          cell * cols as f32 + 100.0, cell * rows.len() as f32);
-    svg += "<rect width='100%' height='100%' fill='#16161c'/>";
-    for (r, (name, make)) in rows.iter().enumerate() {
-        svg += &format!("<text x='4' y='{}' fill='white' font-size='12'>{name}</text>", r as f32 * cell + 60.0);
-        for c in 0..cols {
-            let t = LOOP * (0.1 + 0.15 * c as f32);
-            let d = make(t);
-            let (ox, oy) = (100.0 + c as f32 * cell, r as f32 * cell);
-            svg += &format!("<rect x='{ox}' y='{oy}' width='{cell}' height='{cell}' fill='none' stroke='#333'/>");
-            for (lines, color) in [(&d.faint, "#777"), (&d.lines, "#4dd980")] {
-                for l in lines {
-                    let pts: Vec<String> = l.iter().map(|p| format!("{},{}", ox + p.0 * cell, oy + p.1 * cell)).collect();
-                    svg += &format!("<polyline points='{}' fill='none' stroke='{color}' stroke-width='2'/>", pts.join(" "));
+    let mut shows: Vec<(String, Box<dyn Fn(f32) -> Demo>)> = vec![];
+    for g in [Gesture::SwipeLeft, Gesture::SwipeUp, Gesture::One, Gesture::Two, Gesture::ThumbsUp, Gesture::ThumbsDown, Gesture::Chin, Gesture::BothPalms] {
+        shows.push((g.name().into(), Box::new(move |t| demo::gesture(g, None, t))));
+    }
+    for (n, b) in [("turn on", Basic::TurnOn), ("turn off", Basic::TurnOff), ("cursor", Basic::Cursor), ("touch click", Basic::Click(ClickFinger::Touch)),
+                   ("ring flick", Basic::Click(ClickFinger::Ring)), ("right click", Basic::RightClick), ("two hands", Basic::TwoHands),
+                   ("point scroll", Basic::Scroll(ScrollWith::Point)), ("fingertips", Basic::Scroll(ScrollWith::Fingertips))] {
+        shows.push((n.into(), Box::new(move |t| demo::basic(b, t))));
+    }
+    let moments: Vec<f32> = std::env::args().nth(2).map_or(vec![0.45], |m| m.split(',').map(|x| x.parse().unwrap()).collect());
+    let mut out = String::new();
+    for (name, make) in &shows {
+        for m in &moments {
+            let d = make(LOOP * m);
+            let label = if moments.len() > 1 { format!("{name} {m}") } else { name.clone() };
+            for l in &d.faint { out += &format!("{label}|faint|0|0|{}\n", l.iter().map(|p| format!("{:.4} {:.4}", p.0, p.1)).collect::<Vec<_>>().join(" ")) }
+            for h in &d.hands {
+                for mark in h.marks() {
+                    let (kind, w, near, v) = match mark { Mark::Palm(v) => ("palm", 0.0, 0.0, v), Mark::Finger(v, w, n) => ("finger", w, n, v) };
+                    out += &format!("{label}|{kind}|{w:.4}|{near:.3}|{}\n", v.iter().map(|p| format!("{:.4} {:.4}", p.0, p.1)).collect::<Vec<_>>().join(" "));
                 }
             }
         }
     }
-    svg += "</svg>";
-    std::fs::write(std::env::args().nth(1).expect("output path"), svg).unwrap();
+    std::fs::write(std::env::args().nth(1).expect("output path"), out).unwrap();
 }
