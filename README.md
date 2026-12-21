@@ -6,6 +6,15 @@ opening apps and links, commands, clicks and dictation. Pictures from the camera
 Runs on macOS 15 or later on Apple silicon, Windows 10 or 11 (x64), and Linux (x64 or arm64, in an X11 session).
 Intel Macs aren't supported: MediaPipe no longer ships its library for them.
 
+## Install
+
+On a Mac:
+
+    brew install --cask escottalexander/tap/gesture-control
+
+Windows and Linux builds are attached to each [release](https://github.com/escottalexander/gesture-control/releases):
+unzip or untar it and run `gesture-control`. MediaPipe and the models sit next to it.
+
 ## Build
 
 The code is in `app/`. Each build downloads Rust 1.100.1, MediaPipe and the hand and face models the first time.
