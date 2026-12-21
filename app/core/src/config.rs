@@ -120,8 +120,8 @@ impl FromStr for Action {
             ("double", "click") => Action::DoubleClick,
             ("turn", "off") => Action::TurnOff,
             // Holding a shortcut down or repeating it are gone: older files press it once.
-            ("hold" | "repeat", _) => Action::Keys(keys::parse(&need("a shortcut")?)?.text()),
-            ("keys", _) => Action::Keys(keys::parse(&need("a shortcut")?)?.text()),
+            ("hold" | "repeat", _) => Action::Keys(keys::tidy(&need("a shortcut")?)?),
+            ("keys", _) => Action::Keys(keys::tidy(&need("a shortcut")?)?),
             ("type", _) => Action::Type(need("text")?),
             ("open", _) => Action::OpenApp(need("an app")?),
             ("url", _) => Action::OpenUrl(need("a link")?),

@@ -5,7 +5,6 @@ use gesture_core::demo::Demo;
 use gesture_core::hand3d::{Mark, Solid};
 use gesture_core::poses::{BONES, Face, Hand, Point, Scene};
 use gpui::{prelude::*, *};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 pub const WIDTH: f32 = 460.0;
 const HEIGHT: f32 = 680.0;
@@ -172,6 +171,7 @@ impl Hud {
 #[cfg(target_os = "macos")]
 fn let_clicks_through(window: &Window) {
     use objc2_app_kit::{NSView, NSWindowCollectionBehavior};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
     let RawWindowHandle::AppKit(h) = handle.as_raw() else { return };
     // SAFETY: GPUI gives a live NSView, and this runs on the main thread.
@@ -185,6 +185,7 @@ fn let_clicks_through(window: &Window) {
 }
 #[cfg(target_os = "windows")]
 fn let_clicks_through(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
     let RawWindowHandle::Win32(h) = handle.as_raw() else { return };

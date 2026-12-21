@@ -91,6 +91,28 @@ pub fn parse_for(text: &str, os: Os) -> Result<Combo, String> {
     if c.key.is_empty() { Err(format!("\"{text}\" needs a key")) } else { Ok(c) }
 }
 
+/// A shortcut written the usual way, such as "ctrl+shift+t", keeping its modifiers as written, so
+/// a settings file means the same on every system ("cmd" stays "cmd" rather than becoming Ctrl).
+pub fn tidy(text: &str) -> Result<String, String> {
+    let (mut mods, mut key) = ([false; 5], None);
+    for part in text.split('+').map(|p| p.trim().to_lowercase()) {
+        let slot = match part.as_str() {
+            "ctrl" | "control" => 0, "alt" | "option" => 1, "shift" => 2, "super" | "win" | "windows" | "meta" => 3, "cmd" | "command" => 4,
+            k => {
+                let k = match k { "enter" => "return", "esc" => "escape", "pgup" => "pageup", "pgdn" => "pagedown", "del" => "delete", k => k };
+                if !CODES.iter().any(|(n, _)| *n == k) && !NOT_ON_MAC.contains(&k) { return Err(format!("Unknown key \"{k}\"")) }
+                if key.is_some() { return Err(format!("\"{text}\" has two keys")) }
+                key = Some(k.to_string());
+                continue;
+            }
+        };
+        mods[slot] = true;
+    }
+    let key = key.ok_or_else(|| format!("\"{text}\" needs a key"))?;
+    let names = ["ctrl+", "alt+", "shift+", "super+", "cmd+"];
+    Ok(names.iter().zip(mods).filter(|(_, on)| *on).map(|(n, _)| *n).collect::<String>() + &key)
+}
+
 /// A key's name from its key code, such as "left" for 123.
 pub fn name_of(code: u16) -> Option<&'static str> { CODES.iter().find(|(_, c)| *c == code).map(|(n, _)| *n) }
 
@@ -108,7 +130,7 @@ pub fn from_menu(ch: &str, modifiers: i64, code: Option<u16>) -> Option<String> 
         .or_else(|| (plain.chars().count() == 1 && CODES.iter().any(|(k, _)| *k == plain)).then_some(plain))
         .or_else(|| code.and_then(name_of).map(String::from))?;
     let c = Combo { cmd: modifiers & 8 == 0, shift: modifiers & 1 != 0, alt: modifiers & 2 != 0, ctrl: modifiers & 4 != 0, sup: false, code: 0, key };
-    parse(&c.text()).ok().map(|c| c.text())
+    tidy(&c.text()).ok()
 }
 
 impl Combo {

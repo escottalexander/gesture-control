@@ -462,10 +462,10 @@ fn fist_and_swipe_moves_between_desktops() {
     p.hold2(0.6, H { x: 0.15, ..PALM }, fist);
     for k in 0..=8 { p.step2(Some(H { x: 0.15 + 0.3 * k as f32 / 8.0, ..PALM }), Some(fist)) }
     p.hold2(0.5, H { x: 0.45, ..PALM }, fist);
-    assert_eq!(p.keys(), ["ctrl+right"], "{:?}", p.log);
-    assert_eq!(gesture_core::controller::describe(&"keys ctrl+right".parse().unwrap()), "next desktop");
+    assert_eq!(p.keys(), [next_desktop()], "{:?}", p.log);
+    #[cfg(target_os = "macos")] assert_eq!(gesture_core::controller::describe(&"keys ctrl+right".parse().unwrap()), "next desktop");
     // Arrows are sent the way a real keyboard sends them, or macOS ignores them for desktops.
-    assert_ne!(keys::parse("ctrl+right").unwrap().special_flags(), 0);
+    #[cfg(target_os = "macos")] assert_ne!(keys::parse("ctrl+right").unwrap().special_flags(), 0);
     assert_eq!(keys::parse("cmd+k").unwrap().special_flags(), 0);
 }
 
@@ -737,7 +737,7 @@ fn older_settings_gain_the_new_gestures_once() {
     // Older settings gain the desktop swipes, without replacing what you set.
     let c = Config::parse("version = 1\n[everywhere_modified]\n\"swipe left\" = \"keys cmd+[\"").unwrap();
     assert_eq!(c.everywhere_modified.get(&Gesture::SwipeLeft), Some(&"keys cmd+[".parse().unwrap()));
-    assert_eq!(c.everywhere_modified.get(&Gesture::SwipeRight), Some(&"keys ctrl+right".parse().unwrap()));
+    assert_eq!(c.everywhere_modified.get(&Gesture::SwipeRight), Some(&format!("keys {}", next_desktop()).parse().unwrap()));
     // Removed gestures and actions don't stop an older file loading.
     let c = Config::parse("practice = true\nsnap = true\n[controls]\ncursor = \"four fingers\"\nquick_click = true\n\
         [everywhere]\n\"three fingers\" = \"keys cmd+k\"\n\"thumbs up\" = \"hold space\"\n\
@@ -747,7 +747,9 @@ fn older_settings_gain_the_new_gestures_once() {
     assert_eq!(c.everywhere.get(&Gesture::ThumbsUp), Some(&Action::Keys("space".into())));
 }
 
+/// How a Mac reads and shows them; `shortcuts_read_the_same_on_every_system` covers the others.
 #[test]
+#[cfg(target_os = "macos")]
 fn shortcuts() {
     let c = keys::parse("Shift+Command+K").unwrap();
     assert_eq!((c.text().as_str(), c.symbols().as_str(), c.code), ("shift+cmd+k", "⇧⌘K", 40));
@@ -1116,7 +1118,7 @@ fn the_modifier_hand_survives_misreads() {
         // The sweeping hand blurs away for a frame too.
         for i in 0..=8 { step(&mut p, (i != 4).then_some(H { x: 0.15 + 0.3 * i as f32 / 8.0, ..PALM })) }
         for _ in 0..15 { step(&mut p, Some(H { x: 0.45, ..PALM })) }
-        assert_eq!(p.keys(), ["ctrl+right"], "start {start}: {:?}", p.main_events());
+        assert_eq!(p.keys(), [next_desktop()], "start {start}: {:?}", p.main_events());
         assert!(p.c.rec.awake, "start {start}");
         // Opened and lowered, the fist no longer counts.
         p.gone(0.8);
@@ -1160,7 +1162,7 @@ fn thumb_left_deletes_and_keeps_deleting_while_held() {
     assert_eq!(p.keys().len(), held);
     // Rock on selects everything.
     p.log.clear(); p.hold(0.8, up("ip"));
-    assert_eq!(p.keys(), ["cmd+a"]);
+    assert_eq!(p.keys(), [keys::named("Select all").unwrap()]);
     assert_eq!(gesture_core::controller::describe(&"keys cmd+a".parse().unwrap()), "select all");
     // Swipes never repeat, even set to backspace.
     configure(&mut p, |c| { c.apps[0].gestures.insert(Gesture::SwipeRight, "keys backspace".parse().unwrap()); });
@@ -1253,9 +1255,9 @@ fn practice_text_box() {
     let start = p.text.clone();
     p.apply(Effect::Keys("backspace".into()), 0.0);
     assert_eq!(p.text, start[..start.len() - 1]);
-    p.apply(Effect::Keys("cmd+z".into()), 0.05);
+    p.apply(Effect::Keys(keys::named("Undo").unwrap().into()), 0.05);
     assert_eq!(p.text, start, "undo puts the letter back");
-    p.apply(Effect::Keys("cmd+a".into()), 0.1);
+    p.apply(Effect::Keys(keys::named("Select all").unwrap().into()), 0.1);
     assert!(p.selected);
     p.apply(Effect::Keys("backspace".into()), 0.2);
     assert!(p.text.is_empty() && !p.selected);
@@ -1277,7 +1279,7 @@ fn practice_desktops_and_tabs() {
     use gesture_core::controller::Effect;
     use gesture_core::practice::{scene_for, Practice, Scene, Task, DESKTOPS};
     let keys = |k: &str| Action::Keys(k.into());
-    assert_eq!(scene_for(Some(&keys("ctrl+right"))), Scene::Desktops);
+    assert_eq!(scene_for(Some(&keys(next_desktop()))), Scene::Desktops);
     assert_eq!(scene_for(Some(&keys("ctrl+shift+tab"))), Scene::Tabs);
     assert_eq!(scene_for(Some(&keys("backspace"))), Scene::Text);
     assert_eq!(scene_for(Some(&Action::Record)), Scene::Text);
@@ -1285,16 +1287,16 @@ fn practice_desktops_and_tabs() {
 
     // Previous desktop starts on the second, so there's somewhere to go.
     let mut config = Config::default();
-    config.everywhere.insert(Gesture::SwipeRight, keys("ctrl+left"));
+    config.everywhere.insert(Gesture::SwipeRight, keys(previous_desktop()));
     let mut p = Practice::new(Task::Act).for_gesture(Some(Gesture::SwipeRight), &config);
     assert_eq!(p.desktop, 1);
-    p.apply(Effect::Keys("ctrl+left".into()), 1.0);
+    p.apply(Effect::Keys(previous_desktop().into()), 1.0);
     assert_eq!(p.desktop, 0);
-    p.apply(Effect::Keys("ctrl+left".into()), 2.0);
+    p.apply(Effect::Keys(previous_desktop().into()), 2.0);
     assert_eq!(p.desktop, 0, "no desktop before the first");
     p.tick(3.0);
     assert!((p.desktop_at() - 0.0).abs() < 1e-3, "settles after the bump");
-    for k in 0..5 { p.apply(Effect::Keys("ctrl+right".into()), 4.0 + k as f64); }
+    for k in 0..5 { p.apply(Effect::Keys(next_desktop().into()), 4.0 + k as f64); }
     assert_eq!(p.desktop, DESKTOPS - 1);
 
     p.apply(Effect::Keys("ctrl+tab".into()), 10.0);
@@ -1347,3 +1349,7 @@ fn shortcuts_read_the_same_on_every_system() {
     assert_eq!(gesture_core::keys::lone_modifier_name("left win"), Some("left command"));
     assert_eq!(gesture_core::keys::lone_modifier_name("right ctrl"), Some("right control"));
 }
+
+/// The system's own desktop shortcuts, which the swipes do at first.
+fn next_desktop() -> &'static str { keys::desktop_moves(keys::OS)[1] }
+fn previous_desktop() -> &'static str { keys::desktop_moves(keys::OS)[0] }
