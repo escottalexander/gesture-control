@@ -172,6 +172,7 @@ impl Engine {
     fn receive(&mut self, generation: u32, message: Message, cx: &mut Context<Self>) {
         match message {
             Message::Reply(r) => {
+                if matches!(r, Reply::DictateStarted(Err(_))) && let Some(p) = self.practice.as_mut() { p.listening = false }
                 let effects = self.ctl.on_reply(r);
                 self.perform(effects);
             }
@@ -184,6 +185,9 @@ impl Engine {
             }
             Message::Hand(Ok(update)) => {
                 if self.camera != CameraState::On { self.camera = CameraState::On; cx.emit(Changed) }
+                // Fallen behind (the window busy, say): skip what's stale rather than act on it late,
+                // so a moment's delay can't build up into seconds of the cursor lagging behind your hand.
+                if self.replay.is_none() && update.at.elapsed() > std::time::Duration::from_millis(250) { return }
                 self.watch_front_app();
                 self.scene = update.scene;
                 let now = update.at.saturating_duration_since(self.start).as_secs_f64();
@@ -263,6 +267,12 @@ impl Engine {
         for effect in effects {
             if matches!(effect, Effect::Sound(_)) { self.carry_out(vec![effect]); continue }
             let now = self.now;
+            // Set-up dictation runs for real, typing into the practice text box.
+            if self.practice.as_ref().is_some_and(|p| p.real(&effect)) {
+                if let Some(p) = self.practice.as_mut() { p.apply(effect.clone(), now); }
+                self.carry_out(vec![effect]);
+                continue;
+            }
             if let Some(r) = self.practice.as_mut().and_then(|p| p.apply(effect, now)) {
                 let more = self.ctl.on_reply(r);
                 self.perform(more);

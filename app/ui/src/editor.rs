@@ -214,7 +214,7 @@ impl Editor {
             if now != allowed { allowed = now; cx.notify() }
         }).is_ok() { cx.background_executor().timer(Duration::from_secs(1)).await }).detach();
         let live = cx.new(|cx| { cx.observe(&engine, |_, _, cx| cx.notify()).detach(); Live { engine: engine.clone() } });
-        let stage = cx.new(|cx| tutorial::Stage::new(engine.clone(), cx));
+        let stage = cx.new(|cx| tutorial::Stage::new(engine.clone(), window, cx));
         let scope = match actions::front_app() {
             Some(a) if config.app(&a.bundle_id).is_some() => Scope::App(a.bundle_id),
             _ => Scope::Everywhere,
@@ -1161,8 +1161,12 @@ fn action_menu(menu: PopupMenu, me: WeakEntity<Editor>, slot: Slot, inherit: Opt
 }
 
 impl Render for Editor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = if self.engine.read(cx).welcome { self.welcome(cx) } else { match self.tab { Tab::Gestures => self.gesture_list(cx), Tab::Create => self.create(cx), Tab::Controls => self.controls(cx), Tab::Tuning => self.tuning(cx), Tab::Tutorial => self.tutorial(cx), Tab::Settings => self.settings(cx) } };
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The room the page has between the two side panels, for the tutorial to fill.
+        let view = window.viewport_size();
+        let room = (f32::from(view.width) - 204.0 - 264.0 - 64.0, f32::from(view.height));
+        let body = if self.engine.read(cx).welcome { self.welcome(cx) } else { match self.tab { Tab::Gestures => self.gesture_list(cx), Tab::Create => self.create(cx), Tab::Controls => self.controls(cx), Tab::Tuning => self.tuning(cx), Tab::Tutorial => self.tutorial(room, cx), Tab::Settings => self.settings(cx) } };
+        let widest = if self.tab == Tab::Tutorial { 1600.0 } else { 820.0 };
         let engine = self.engine.read(cx);
         let (bad, unsaved) = (engine.config_error.clone(), engine.save_error.clone());
         let t = cx.theme();
@@ -1175,7 +1179,7 @@ impl Render for Editor {
             .children(unsaved.map(|e| div().px_4().py_2().text_sm().bg(danger.opacity(0.15)).child(e)))
             .child(div().flex().flex_1().min_h_0()
                 .child(self.sidebar(cx))
-                .child(div().flex_1().min_w_0().h_full().child(div().size_full().px_8().py_6().child(div().max_w(px(820.0)).child(body)).overflow_y_scrollbar()))
+                .child(div().flex_1().min_w_0().h_full().child(div().size_full().px_8().py_6().child(div().max_w(px(widest)).child(body)).overflow_y_scrollbar()))
                 .child(self.status(cx)))
     }
 }

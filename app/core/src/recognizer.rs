@@ -117,7 +117,11 @@ const NEAR: f32 = 1.6;
 /// `level`: palm towards the floor, for swiping up and down.
 struct Mark { t: f64, at: Point, sweeps: bool, open: bool, level: bool }
 
-enum Two { Deciding { hands: (Point, Point) }, Drag, Zoom { gap: f32 }, Ignored }
+/// The second hand while pinching. `Resting`: it only looked like a pinch (curled on a rail, say)
+/// and stayed put while this hand moved, so the cursor carries on as if it weren't there.
+enum Two { Deciding { hands: (Point, Point) }, Drag, Zoom { gap: f32 }, Ignored, Resting }
+/// After a zoom, the cursor waits this long once the other hand has gone, so lowering it doesn't move anything.
+const AFTER_ZOOM: f64 = 0.6;
 
 /// The little fingertip this close to the pinch, in hand sizes, is touching it; this far is apart again.
 const TOUCH: f32 = 0.32;
@@ -701,6 +705,8 @@ impl Recognizer {
                     let g = pose_gesture(p)?;
                     if self.standard_off(g) || self.is_control(g) || quiet && g != Gesture::Chin { return None }
                     if self.t.after_swipe && p.is_open() { return None }
+                    // Mid-scroll, the little finger can flick out: that's still the scroll, not rock on.
+                    if g == Gesture::RockOn && self.t.point.is_some() { return None }
                     // Finger counts are shown deliberately: upright and flat to the camera.
                     let counting = matches!(g, Gesture::One | Gesture::Two);
                     if counting && !hand.upright_and_flat() {
@@ -827,29 +833,40 @@ impl Recognizer {
                         return;
                     }
                     Some(Two::Ignored) => return,
-                    Some(Two::Drag) => None,
+                    Some(Two::Drag | Two::Resting) => None,
                 };
                 if let Some((a, b)) = start {
                     let first = dist(a, b);
-                    if (gap - first).abs() > 0.5 * size { p.two = Some(Two::Zoom { gap: first }) }
-                    else if dist(a, at) > 0.5 * size && dist(b, o.center()) > 0.3 * size {
+                    // Zooming and dragging both move the two hands; one moving alone is just the cursor.
+                    let (mine, other) = (dist(a, at) / size, dist(b, o.center()) / size);
+                    if (gap - first).abs() > 0.5 * size && mine > 0.15 && other > 0.15 { p.two = Some(Two::Zoom { gap: first }) }
+                    else if mine > 0.5 && other > 0.3 {
                         events.push(Event::DragStart);
                         p.two = Some(Two::Drag);
                         p.moved = true;
                         p.steady.restart(hand, sway, now);
+                    } else if mine > 0.5 && other < 0.15 {
+                        p.two = Some(Two::Resting);
+                        p.steady.restart(hand, sway, now); // carry on from here, without a jump
                     }
                     return;
                 }
             }
-            None if p.two.is_some() && now - p.two_seen > GRACE => {
-                if matches!(p.two, Some(Two::Drag)) { events.push(Event::DragEnd) }
-                // After zooming, the first hand shouldn't suddenly move the cursor.
-                let after_drag = matches!(p.two, Some(Two::Drag));
-                p.two = if after_drag { None } else { Some(Two::Ignored) };
+            // After zooming, the first hand waits a moment, so lowering the other doesn't move the cursor.
+            None if matches!(p.two, Some(Two::Ignored)) => {
+                if now - p.two_seen < AFTER_ZOOM { return }
+                p.two = None;
                 p.steady.restart(hand, sway, now);
                 return;
             }
-            None if p.two.is_some() && !matches!(p.two, Some(Two::Drag)) => return,
+            None if p.two.is_some() && now - p.two_seen > GRACE => {
+                if matches!(p.two, Some(Two::Drag)) { events.push(Event::DragEnd) }
+                p.two = if matches!(p.two, Some(Two::Zoom { .. })) { Some(Two::Ignored) } else { None };
+                p.steady.restart(hand, sway, now);
+                return;
+            }
+            // A blink of the other hand going: hold still, unless it was only resting.
+            None if matches!(p.two, Some(Two::Deciding { .. } | Two::Zoom { .. })) => return,
             None => {}
         }
 

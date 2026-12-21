@@ -35,6 +35,9 @@ const MIDDLE_MCP: usize = 9;
 const PINKY_MCP: usize = 17;
 /// (middle joint, tip) for index, middle, ring and little finger.
 const FINGERS: [(usize, usize); 4] = [(6, 8), (10, 12), (14, 16), (18, 20)];
+/// Pointing, the little finger often drifts partly out of its curl: up to this far, compared with
+/// its middle joint, it still counts as curled. Rock on needs it out farther, so the two never overlap.
+const LOOSE_LITTLE: f32 = 1.2;
 
 pub const BONES: [(usize, usize); 21] = [
     (0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8), (5, 9), (9, 10), (10, 11),
@@ -101,7 +104,7 @@ impl Hand {
     /// straight at the camera is too short to read its lean steadily, so it doesn't count.
     pub fn pointing(&self) -> Option<f32> {
         let reach = |i: usize| dist(self.pts[i], self.pts[WRIST]);
-        let curled = [(10, 12, 1.05), (14, 16, 1.05), (18, 20, 1.2)].iter().all(|&(pip, tip, k)| reach(tip) < k * reach(pip));
+        let curled = [(10, 12, 1.05), (14, 16, 1.05), (18, 20, LOOSE_LITTLE)].iter().all(|&(pip, tip, k)| reach(tip) < k * reach(pip));
         let palm = dist(self.pts[WRIST], self.pts[MIDDLE_MCP]).max(1e-6);
         let showing = dist(self.pts[INDEX_MCP], self.pts[INDEX_TIP]) / palm > 0.4;
         (curled && showing && reach(INDEX_TIP) > 0.8 * reach(6)).then(|| (self.pts[INDEX_TIP].1 - self.pts[INDEX_MCP].1) / palm)
@@ -151,7 +154,8 @@ fn classify(p: &[Point; 21], scale: f32, before: Pose) -> Pose {
         [true, true, true, true] => Pose::Palm,
         [true, false, false, false] => Pose::One,
         [true, true, false, false] => Pose::Two,
-        [true, false, false, true] => Pose::RockOn,
+        [true, false, false, true] if reach(20) > LOOSE_LITTLE * reach(18) => Pose::RockOn,
+        [true, false, false, true] => Pose::One,
         _ => Pose::None,
     }
 }

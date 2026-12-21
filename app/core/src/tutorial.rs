@@ -59,6 +59,7 @@ impl Step {
             Step::Gesture(g) => {
                 let name = crate::controller::capital(&config.gesture_name(g));
                 match config.action("", g) {
+                    Some(a) if crate::practice::leaves(a) => format!("{name} will {}. Practice only names it, so you stay here.", crate::controller::describe(a)),
                     Some(a) if *a != crate::config::Action::Nothing => format!("{name} did: {}.", crate::controller::describe(a)),
                     _ => format!("{name} was seen. It doesn't do anything yet: pick an action below."),
                 }

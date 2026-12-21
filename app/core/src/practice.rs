@@ -101,6 +101,8 @@ pub struct Practice {
     undo: Option<(String, bool)>,
     pub listening: bool,
     paste_at: Option<f64>,
+    /// Dictation is set up, so practice uses it for real: what you say lands in the text box.
+    pub real_dictation: bool,
     /// What was done, newest last, with when.
     pub did: Vec<(String, f64)>,
     /// The gesture being practised, for gesture steps.
@@ -121,7 +123,7 @@ impl Practice {
     pub fn new(task: Task) -> Self {
         Practice {
             task, cursor: (W / 2.0, H / 2.0), scroll: 0.0, at_bottom: false, rounds: 0, over_since: None, reached_at: 0.0, menu: None, ripples: vec![],
-            text: START_TEXT.into(), selected: false, sent: vec![], undo: None, listening: false, paste_at: None, did: vec![],
+            text: START_TEXT.into(), selected: false, sent: vec![], undo: None, listening: false, paste_at: None, real_dictation: false, did: vec![],
             gesture: None, desktop: 0, slide_from: 0.0, slide_at: -10.0, bump: 0.0, tab: 0,
             finished: false, complete: None, now: 0.0,
         }
@@ -130,6 +132,7 @@ impl Practice {
     /// For practising a gesture: starts where its action has somewhere to go.
     pub fn for_gesture(mut self, g: Option<Gesture>, config: &Config) -> Self {
         self.gesture = g;
+        self.real_dictation = config.dictation.is_set_up();
         if let Some(Action::Keys(k)) = g.and_then(|g| config.action("", g)) && previous_desktop(k) {
             self.desktop = 1;
             self.slide_from = 1.0;
@@ -177,6 +180,19 @@ impl Practice {
         }
     }
 
+    /// Dictation, when it's set up, really runs: the Mac starts and stops it, and what it pastes
+    /// lands in the practice text box. Practice still keeps track of whether it's listening.
+    pub fn real(&self, effect: &Effect) -> bool {
+        self.real_dictation && matches!(effect, Effect::DictateStart | Effect::DictateStop | Effect::DictateCancel)
+    }
+    /// Text typed or pasted into the practice text box, by real dictation.
+    pub fn typed(&mut self, text: String, now: f64) {
+        if text == self.text { return }
+        self.undo = Some((std::mem::replace(&mut self.text, text), self.selected));
+        self.selected = false;
+        self.did("Pasted what you said".into(), now);
+    }
+
     /// Carries out an effect here instead of on the Mac, giving the reply the Mac would have.
     pub fn apply(&mut self, effect: Effect, now: f64) -> Option<Reply> {
         self.now = now;
@@ -216,13 +232,15 @@ impl Practice {
             Effect::DictateStart => {
                 self.listening = true;
                 self.did("Dictating".into(), now);
-                return Some(Reply::DictateStarted(Ok(())));
+                // Real dictation answers for itself once it has started.
+                if !self.real_dictation { return Some(Reply::DictateStarted(Ok(()))) }
             }
-            Effect::DictateStop => { self.listening = false; self.paste_at = Some(now + 0.6) }
+            Effect::DictateStop => { self.listening = false; if !self.real_dictation { self.paste_at = Some(now + 0.6) } }
             Effect::DictateCancel => if std::mem::take(&mut self.listening) { self.did("Dictation cancelled".into(), now) },
-            Effect::OpenApp(b) => self.did(capital(&describe(&Action::OpenApp(b))), now),
-            Effect::OpenUrl(u) => self.did(capital(&describe(&Action::OpenUrl(u))), now),
-            Effect::Run(c) => self.did(capital(&describe(&Action::Run(c))), now),
+            // These would take you out of the tutorial, so they're only named.
+            Effect::OpenApp(b) => self.did(skipped(&Action::OpenApp(b)), now),
+            Effect::OpenUrl(u) => self.did(skipped(&Action::OpenUrl(u)), now),
+            Effect::Run(c) => self.did(skipped(&Action::Run(c)), now),
             Effect::Sound(_) | Effect::PointAtFrontWindow | Effect::MouseDown | Effect::MouseUp => {}
         }
         None
@@ -305,6 +323,17 @@ impl Practice {
         }
         if self.text != before.0 { self.undo = Some(before) }
         self.did(name, now);
+    }
+}
+
+fn skipped(a: &Action) -> String { format!("Would {}", describe(a)) }
+
+/// Actions that would take you out of the tutorial, so practice names them instead of doing them.
+pub fn leaves(a: &Action) -> bool {
+    match a {
+        Action::OpenApp(_) | Action::OpenUrl(_) | Action::Run(_) => true,
+        Action::Steps(s) => s.iter().any(leaves),
+        _ => false,
     }
 }
 

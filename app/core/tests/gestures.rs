@@ -7,8 +7,8 @@ const APP: &str = "com.example.app";
 
 /// A drawn upright hand. `fingers` lists the raised ones: t, i, m, r, p.
 #[derive(Clone, Copy)]
-struct H { fingers: &'static str, x: f32, y: f32, size: f32, pinch: bool, thumb: bool, /** upside down */ down: bool, /** pinky tip on the pinch */ touch: bool, /** middle tip on the pinch */ middle: bool, /** every fingertip on the thumb */ bunch: bool, /** palm to the floor, fingers towards the camera */ level: bool, /** index pointing at the camera, leaning this far (down positive), the rest curled */ point: Option<f32>, /** thumb pointing to your left */ left: bool }
-const PALM: H = H { fingers: "timrp", x: 0.5, y: 0.6, size: 0.2, pinch: false, thumb: false, down: false, touch: false, middle: false, bunch: false, level: false, point: None, left: false };
+struct H { fingers: &'static str, x: f32, y: f32, size: f32, pinch: bool, thumb: bool, /** upside down */ down: bool, /** pinky tip on the pinch */ touch: bool, /** middle tip on the pinch */ middle: bool, /** every fingertip on the thumb */ bunch: bool, /** palm to the floor, fingers towards the camera */ level: bool, /** index pointing at the camera, leaning this far (down positive), the rest curled */ point: Option<f32>, /** thumb pointing to your left */ left: bool, /** little finger drifting partly out of a curl */ loose: bool }
+const PALM: H = H { fingers: "timrp", x: 0.5, y: 0.6, size: 0.2, pinch: false, thumb: false, down: false, touch: false, middle: false, bunch: false, level: false, point: None, left: false, loose: false };
 const LEVEL: H = H { level: true, ..PALM };
 fn level_at(x: f32, y: f32) -> H { H { x, y, ..LEVEL } }
 const BUNCH: H = H { fingers: "", bunch: true, ..PALM };
@@ -51,6 +51,7 @@ impl H {
             // Seen end on, the finger is short; it shows only by how far it leans.
             (p[6], p[7], p[8]) = ((-0.5, -0.5 + 0.4 * lean), (-0.65, -0.5 + 0.7 * lean), (-0.75, -0.5 + lean));
         }
+        if self.loose { (p[19], p[20]) = ((0.33, -0.85), (0.35, -0.95)) }
         if self.level { for q in &mut p { q.1 = 0.5 + 0.3 * (q.1 - 0.5) } }
         let flip = if self.down { -1.0 } else { 1.0 };
         Hand::new(&p.map(|(x, y)| (1.0 - (self.x + x * self.size / ASPECT), self.y + flip * y * self.size)), ASPECT, Pose::None)
@@ -553,6 +554,25 @@ fn second_pinch_drags_or_zooms() {
 }
 
 #[test]
+fn a_resting_second_hand_never_freezes_the_cursor() {
+    // The other hand curled on the treadmill rail can look like a pinch. Moving the cursor hand
+    // alone isn't a drag or a zoom, so the cursor carries on.
+    let pinch = |x: f32| H { x, ..PINCH };
+    let mut p = Player::awake();
+    p.hold(0.4, pinch(0.3));
+    for k in 0..15 { p.step(Some(pinch(0.3 + 0.004 * k as f32))) }
+    let moves = |p: &Player, from: usize| p.log[from..].iter().filter(|e| matches!(e, Effect::MoveCursor { .. })).count();
+    let before = p.log.len();
+    for k in 0..45 { p.step2(Some(pinch(0.36 + 0.004 * k as f32)), Some(pinch(0.85))) }
+    assert!(moves(&p, before) > 15, "moved {} times: {:?}", moves(&p, before), p.main_events());
+    assert!(!p.log.iter().any(|e| matches!(e, Effect::Keys(_) | Effect::MouseDown)), "no zoom or drag: {:?}", p.log);
+    // The other hand flickering in and out of view doesn't freeze it either.
+    let before = p.log.len();
+    for k in 0..45 { p.step2(Some(pinch(0.54 - 0.004 * k as f32)), (k % 10 < 3).then_some(pinch(0.85))) }
+    assert!(moves(&p, before) > 15, "moved {} times: {:?}", moves(&p, before), p.main_events());
+}
+
+#[test]
 fn both_palms_show_every_gesture() {
     let mut p = Player::awake();
     p.hold2(0.9, at(0.25, 0.6), at(0.75, 0.6));
@@ -932,6 +952,19 @@ fn pointing_at_the_screen_holds_and_tilting_scrolls() {
 }
 
 #[test]
+fn a_loose_little_finger_while_pointing_still_scrolls_and_is_not_rock_on() {
+    // Pointing, the little finger often drifts partly out of its curl. That's still pointing.
+    let loose = H { fingers: "i", loose: true, x: 0.25, ..PALM };
+    assert_eq!(loose.hand().pose, Pose::One);
+    let mut p = scrolling(ScrollWith::Point);
+    p.hold(1.5, loose);
+    assert!(scrolled(&p, 0) > 0.0);
+    assert!(!did_anything(&p), "{:?}", p.events);
+    // Held up properly, rock on is still rock on.
+    assert_eq!(up("ip").hand().pose, Pose::RockOn);
+}
+
+#[test]
 fn point_speed_has_a_still_middle() {
     use gesture_core::recognizer::point_speed;
     assert_eq!(point_speed(0.0), None);
@@ -1270,7 +1303,20 @@ fn practice_text_box() {
     p.apply(Effect::Keys("return".into()), 2.0);
     assert!(p.text.is_empty() && p.sent.len() == 1);
     p.apply(Effect::OpenApp("com.apple.Safari".into()), 2.1);
-    assert!(p.did.last().unwrap().0.starts_with("Open"));
+    assert!(p.did.last().unwrap().0.starts_with("Would open"), "only named, since it would leave the tutorial");
+
+    // With dictation set up it runs for real: nothing pretend is pasted, and what it types lands in the box.
+    let mut config = gesture_core::config::Config::default();
+    config.dictation.keys = "alt+space".into();
+    let mut p = Practice::new(Task::Act).for_gesture(None, &config);
+    assert!(p.real(&Effect::DictateStart) && !p.real(&Effect::Keys("return".into())));
+    assert!(p.apply(Effect::DictateStart, 0.0).is_none(), "the real start answers for itself");
+    p.apply(Effect::DictateStop, 1.0);
+    assert!(p.tick(3.0).is_none() && !p.listening);
+    p.typed("hello from my voice".into(), 3.5);
+    assert_eq!(p.text, "hello from my voice");
+    p.apply(Effect::Keys(keys::named("Undo").unwrap().into()), 4.0);
+    assert!(p.text.starts_with("Walking"), "undo takes the paste back out");
 }
 
 #[test]

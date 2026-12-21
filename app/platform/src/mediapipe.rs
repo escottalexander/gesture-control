@@ -106,9 +106,9 @@ impl Landmarker {
             options.base = base_options(&path);
             options.running_mode = 2; // video: uses tracking between frames
             options.num_hands = 2;
-            // Finding a new hand stays strict; keeping hold of one is looser, so a hand crossing
-            // your face, skin on skin, isn't dropped.
-            (options.min_detection, options.min_presence, options.min_tracking) = (0.6, 0.4, 0.4);
+            // Keeping hold of a hand is looser than finding one, so a hand crossing your face, skin
+            // on skin, isn't dropped; and finding it again there is MediaPipe's usual 0.5.
+            (options.min_detection, options.min_presence, options.min_tracking) = (0.5, 0.3, 0.3);
             let mut err = ptr::null_mut();
             let status = create(&options, &mut me.handle, &mut err);
             check(status, err, error_free)?;

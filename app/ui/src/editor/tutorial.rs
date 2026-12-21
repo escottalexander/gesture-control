@@ -8,6 +8,7 @@ use gesture_core::practice::{self as p, Scene, Task};
 use gesture_core::tutorial::{self, Step};
 use gpui::{prelude::*, *};
 use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::switch::Switch;
 use gpui_component::{ActiveTheme, Disableable, Sizable};
 use std::time::{Duration, Instant};
@@ -20,6 +21,8 @@ impl Default for Lesson {
 
 /// How long "Complete" shows before the next step: long enough to read what just happened.
 const PAUSE: Duration = Duration::from_millis(2600);
+/// Roughly how tall everything above the practice screen is, page heading included.
+const ABOVE: f32 = 540.0;
 
 impl Editor {
     pub(super) fn open_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
@@ -72,7 +75,12 @@ impl Editor {
         }).detach();
     }
 
-    pub(super) fn tutorial(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// `room` is the width and height the page has. In a big window the steps sit beside a larger practice screen.
+    pub(super) fn tutorial(&self, room: (f32, f32), cx: &mut Context<Self>) -> AnyElement {
+        let (width, height) = room;
+        // The practice screen grows to fill the card's width, short enough that the steps above it still fit.
+        let scale = ((width - 42.0) / p::W).min((height - ABOVE) / p::H).clamp(1.0, 3.0);
+        if self.stage.read(cx).scale != scale { self.stage.update(cx, |s, cx| { s.scale = scale; cx.notify() }) }
         let t = cx.theme();
         let (muted, border, accent) = (t.muted_foreground, t.border, t.primary);
         let engine = self.engine.read(cx);
@@ -82,7 +90,7 @@ impl Editor {
         let steps = tutorial::steps(&config);
         let head = page_head("Tutorial", "Each step shows a gesture, then lets you try it on a practice screen that only your hands can move. \
             Nothing happens on the rest of your computer meanwhile, and you can change what each gesture does as you go.", muted);
-        let page = div().flex().flex_col().gap_6().max_w(px(640.0)).child(head);
+        let page = div().flex().flex_col().gap_6().max_w(px((p::W * scale + 42.0).max(640.0))).child(head);
         let card = || div().flex().flex_col().gap_4().p_5().border_1().border_color(border).rounded_lg();
 
         if self.lesson.finished || self.lesson.step >= steps.len() {
@@ -140,48 +148,65 @@ impl Editor {
             None => div().pt_4().border_t_1().border_color(border).text_sm().text_color(muted).child("A different gesture can do this: see Controls."),
         };
 
-        page.child(card()
-            .child(progress)
-            .child(div().text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD).child(step.title(&config)))
-            .child(demonstration(move |t| step.demo(&demo_config, t), accent, 132.0))
-            .child(status)
-            .child(self.stage.clone())
-            .child(what)
-            .child(div().flex().gap_2().pt_2()
-                .child(Button::new("lesson-back").outline().label("Back").disabled(i == 0).on_click(cx.listener(move |me, _, _, cx| me.start_lesson(i.saturating_sub(1), cx))))
-                .child(Button::new("lesson-next").label(if done { "Next" } else { "Skip" }).map(|b| if done { b.primary() } else { b.ghost() })
-                    .on_click(cx.listener(move |me, _, _, cx| me.start_lesson(i + 1, cx))))))
+        let big = scale >= 1.5;
+        let title = div().text_size(px(if big { 24.0 } else { 20.0 })).font_weight(FontWeight::SEMIBOLD).child(step.title(&config));
+        let demo = demonstration(move |t| step.demo(&demo_config, t), accent, if big { 160.0 } else { 132.0 });
+        // Up by the progress, so they're in reach however big the practice screen is.
+        let buttons = div().flex().gap_2()
+            .child(Button::new("lesson-back").outline().label("Back").disabled(i == 0).on_click(cx.listener(move |me, _, _, cx| me.start_lesson(i.saturating_sub(1), cx))))
+            .child(Button::new("lesson-next").label(if done { "Next" } else { "Skip" }).map(|b| if done { b.primary() } else { b.ghost() })
+                .on_click(cx.listener(move |me, _, _, cx| me.start_lesson(i + 1, cx))));
+        let top = div().flex().items_center().justify_between().child(progress).child(buttons);
+        page.child(card().child(top).child(title).child(demo).child(status).child(self.stage.clone()).child(what))
             .into_any_element()
     }
 }
 
 /// The practice screen: a pretend cursor, buttons and page that only gestures move.
-pub struct Stage { engine: Entity<Engine> }
+pub struct Stage {
+    engine: Entity<Engine>,
+    /// How much bigger than its usual size the practice screen is drawn, to fill a big window.
+    pub scale: f32,
+    /// A real text box, for set-up dictation to paste into.
+    input: Entity<InputState>,
+    _sub: Subscription,
+}
 impl Stage {
-    pub fn new(engine: Entity<Engine>, cx: &mut Context<Self>) -> Self {
+    pub fn new(engine: Entity<Engine>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&engine, |_, _, cx| cx.notify()).detach();
-        Stage { engine }
+        let input = cx.new(|cx| InputState::new(window, cx));
+        let _sub = cx.subscribe(&input, |me: &mut Stage, input, e: &InputEvent, cx| if matches!(e, InputEvent::Change) {
+            let text = input.read(cx).value().to_string();
+            me.engine.update(cx, |e, cx| { let now = e.now; if let Some(p) = e.practice.as_mut() { p.typed(text, now) } cx.notify() });
+        });
+        Stage { engine, scale: 1.0, input, _sub }
     }
 }
 
-fn at(x: f32, y: f32, w: f32, h: f32) -> Div { div().absolute().left(px(x - w / 2.0)).top(px(y - h / 2.0)).w(px(w)).h(px(h)) }
-
 impl Render for Stage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let k = self.scale;
+        let at = |x: f32, y: f32, w: f32, h: f32| div().absolute().left(px(k * (x - w / 2.0))).top(px(k * (y - h / 2.0))).w(px(k * w)).h(px(k * h));
+        // Keep the real text box showing the same text as the practice screen, which gestures also edit.
+        let shown = self.engine.read(cx).practice.as_ref().filter(|p| p.real_dictation).map(|p| (p.text.clone(), p.listening));
+        if let Some((text, listening)) = shown {
+            if self.input.read(cx).value().as_ref() != text { self.input.update(cx, |i, cx| i.set_value(text, window, cx)) }
+            if listening && !self.input.read(cx).focus_handle(cx).is_focused(window) { self.input.update(cx, |i, cx| i.focus(window, cx)) }
+        }
         let t = cx.theme();
         let (muted, border, accent, fg, bg, danger) = (t.muted_foreground, t.border, t.primary, t.foreground, t.secondary, t.danger);
         let engine = self.engine.read(cx);
         let Some(pr) = engine.practice.as_ref() else { return div().into_any_element() };
         let awake = engine.ctl.rec.awake;
         let now = pr.now;
-        let mut area = div().relative().w(px(p::W)).h(px(p::H)).flex_none().rounded_lg().overflow_hidden().bg(bg).border_1().border_color(border);
+        let mut area = div().relative().w(px(k * p::W)).h(px(k * p::H)).flex_none().rounded_lg().overflow_hidden().bg(bg).border_1().border_color(border);
         let (cx_, cy_) = pr.cursor;
         let mut cursor = true;
         match pr.task {
             Task::Light => {
                 cursor = false;
                 area = area.child(div().size_full().flex().flex_col().items_center().justify_center().gap_3()
-                    .child(div().size(px(72.0)).rounded_full().border_2().border_color(if awake { accent } else { border })
+                    .child(div().size(px(k * 72.0)).rounded_full().border_2().border_color(if awake { accent } else { border })
                         .bg(if awake { accent } else { muted.opacity(0.15) }))
                     .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(if awake { fg } else { muted })
                         .child(if awake { "Gestures are on" } else { "Gestures are off" })));
@@ -212,11 +237,11 @@ impl Render for Stage {
                 let over = pr.on_file();
                 area = area.child(at(p::FILE.0, p::FILE.1, p::FILE_SIZE.0, p::FILE_SIZE.1).rounded_md().flex().flex_col().items_center().justify_center().gap_1()
                     .bg(if over { accent.opacity(0.18) } else { gpui::transparent_black() })
-                    .child(div().w(px(36.0)).h(px(44.0)).rounded_sm().bg(fg.opacity(0.85)))
+                    .child(div().w(px(k * 36.0)).h(px(k * 44.0)).rounded_sm().bg(fg.opacity(0.85)))
                     .child(div().text_xs().child("Notes.txt")));
                 if let Some((mx, my)) = pr.menu {
                     let item = |s: &'static str| div().px_3().py_1().text_sm().child(s);
-                    area = area.child(div().absolute().left(px(mx.min(p::W - 150.0))).top(px(my.min(p::H - 100.0))).w(px(140.0)).py_1()
+                    area = area.child(div().absolute().left(px(k * mx.min(p::W - 150.0))).top(px(k * my.min(p::H - 100.0))).w(px(140.0)).py_1()
                         .rounded_md().bg(t.popover).border_1().border_color(border).shadow_md()
                         .child(item("Open")).child(item("Rename")).child(item("Move to Trash")));
                 }
@@ -224,7 +249,7 @@ impl Render for Stage {
             Task::Scroll => {
                 cursor = false;
                 let line = |w: f32| div().h(px(8.0)).w(relative(w)).rounded_full().bg(muted.opacity(0.35));
-                let mut page = div().absolute().left_0().top(px(-pr.scroll)).w_full().h(px(p::PAGE)).flex().flex_col().gap_3().p_6()
+                let mut page = div().absolute().left_0().top(px(-k * pr.scroll)).w_full().h(px(k * p::PAGE)).flex().flex_col().gap_3().p_6()
                     .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("A long page"))
                     .child(div().text_sm().text_color(muted).child("Point up or down to scroll. The farther you point, the faster it goes."));
                 for k in 0..40 { page = page.child(line([0.92, 0.85, 0.97, 0.6][k % 4])) }
@@ -234,7 +259,7 @@ impl Render for Stage {
                     .when(pr.at_bottom && !pr.finished, |a| a.child(div().absolute().top_3().left_0().right_0().flex().justify_center()
                         .child(div().px_4().py_2().rounded_lg().bg(t.popover.opacity(0.92)).border_1().border_color(accent)
                             .text_color(accent).text_lg().font_weight(FontWeight::SEMIBOLD).child("Now scroll up ↑"))))
-                    .child(div().absolute().right_1().top(px(4.0 + share * (p::H - 48.0))).w(px(4.0)).h(px(40.0)).rounded_full().bg(muted.opacity(0.6)));
+                    .child(div().absolute().right_1().top(px(k * (4.0 + share * (p::H - 48.0)))).w(px(4.0)).h(px(40.0)).rounded_full().bg(muted.opacity(0.6)));
             }
             Task::Act if pr.scene(&engine.ctl.config) != Scene::Text => {
                 cursor = false;
@@ -243,21 +268,21 @@ impl Render for Stage {
                     Scene::Desktops => {
                         let pos = pr.desktop_at();
                         const HUES: [f32; 3] = [0.58, 0.76, 0.07];
-                        for k in 0..p::DESKTOPS {
-                            let window = |x: f32, y: f32, w: f32, h: f32| div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).rounded_md()
+                        for n in 0..p::DESKTOPS {
+                            let window = |x: f32, y: f32, w: f32, h: f32| div().absolute().left(px(k * x)).top(px(k * y)).w(px(k * w)).h(px(k * h)).rounded_md()
                                 .bg(hsla(0.0, 0.0, 0.96, 0.92)).shadow_md().child(div().h(px(14.0)).rounded_t_md().bg(hsla(0.0, 0.0, 0.82, 1.0)));
-                            area = area.child(div().absolute().top_0().left(px((k as f32 - pos) * p::W)).w(px(p::W)).h(px(p::H))
-                                .bg(hsla(HUES[k], 0.45, 0.32, 1.0))
-                                .child(window(36.0 + 30.0 * k as f32, 46.0, 150.0, 100.0))
-                                .child(window(250.0 - 40.0 * k as f32, 90.0, 140.0, 90.0))
+                            area = area.child(div().absolute().top_0().left(px(k * (n as f32 - pos) * p::W)).w(px(k * p::W)).h(px(k * p::H))
+                                .bg(hsla(HUES[n], 0.45, 0.32, 1.0))
+                                .child(window(36.0 + 30.0 * n as f32, 46.0, 150.0, 100.0))
+                                .child(window(250.0 - 40.0 * n as f32, 90.0, 140.0, 90.0))
                                 .child(div().absolute().inset_0().flex().items_center().justify_center()
                                     .child(div().px_4().py_1().rounded_lg().bg(hsla(0.0, 0.0, 0.0, 0.45)).text_color(gpui::white())
-                                        .text_size(px(26.0)).font_weight(FontWeight::BOLD).child(format!("Desktop {}", k + 1)))));
+                                        .text_size(px(k * 26.0)).font_weight(FontWeight::BOLD).child(format!("Desktop {}", n + 1)))));
                         }
                         // Which desktop, as dots along the top.
                         area = area.child(div().absolute().top_2().left_0().right_0().flex().justify_center().gap_1p5()
-                            .children((0..p::DESKTOPS).map(|k| div().size(px(7.0)).rounded_full()
-                                .bg(if k == pr.desktop { gpui::white() } else { hsla(0.0, 0.0, 1.0, 0.4) }))));
+                            .children((0..p::DESKTOPS).map(|n| div().size(px(7.0)).rounded_full()
+                                .bg(if n == pr.desktop { gpui::white() } else { hsla(0.0, 0.0, 1.0, 0.4) }))));
                     }
                     Scene::Tabs => {
                         let tabs = div().flex().gap_1().px_2().pt_2().bg(t.muted.opacity(0.6)).children(p::TABS.iter().enumerate().map(|(k, name)| {
@@ -268,14 +293,14 @@ impl Render for Stage {
                         let line = |w: f32| div().h(px(8.0)).w(relative(w)).rounded_full().bg(muted.opacity(0.3));
                         area = area.child(div().absolute().inset_0().flex().flex_col().child(tabs)
                             .child(div().flex_1().bg(t.background).p_5().flex().flex_col().gap_3()
-                                .child(div().text_size(px(24.0)).font_weight(FontWeight::BOLD).child(p::TABS[pr.tab]))
+                                .child(div().text_size(px(k * 24.0)).font_weight(FontWeight::BOLD).child(p::TABS[pr.tab]))
                                 .child(line(0.9)).child(line(0.75)).child(line(0.82))));
                     }
                     _ => {
                         // What the gesture did, large, as it happens.
                         let inner = match last {
                             Some((what, _)) => div().px_6().py_4().rounded_xl().bg(t.popover).border_1().border_color(accent).shadow_lg()
-                                .text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).text_color(fg).child(what.clone()),
+                                .text_size(px(k * 22.0)).font_weight(FontWeight::SEMIBOLD).text_color(fg).child(what.clone()),
                             None => div().text_sm().text_color(muted).child("Do the gesture to see what it does."),
                         };
                         area = area.child(div().absolute().inset_0().flex().items_center().justify_center().child(inner));
@@ -294,9 +319,17 @@ impl Render for Stage {
                 for s in &pr.sent {
                     chat = chat.child(div().flex().justify_end().child(div().px_3().py_1().rounded_lg().bg(accent).text_color(t.primary_foreground).text_sm().child(s.clone())));
                 }
-                chat = chat.child(div().flex().items_center().gap_2().px_3().py_2().rounded_md().border_1().border_color(if pr.listening { accent } else { border }).bg(t.background)
-                    .child(div().flex_1().min_w_0().flex().text_sm().child(text).child(div().w(px(1.5)).h(px(16.0)).bg(fg)))
-                    .when(pr.listening, |d| d.child(div().text_xs().text_color(accent).font_weight(FontWeight::MEDIUM).child("● Listening"))));
+                let listening = div().text_xs().text_color(accent).font_weight(FontWeight::MEDIUM).child("● Listening");
+                chat = if pr.real_dictation {
+                    // Real dictation pastes here, into a real text box.
+                    chat.child(div().flex().items_center().gap_2().p_0p5().rounded_md().when(pr.selected, |d| d.bg(accent.opacity(0.35)))
+                        .child(div().flex_1().min_w_0().child(Input::new(&self.input)))
+                        .when(pr.listening, |d| d.child(listening)))
+                } else {
+                    chat.child(div().flex().items_center().gap_2().px_3().py_2().rounded_md().border_1().border_color(if pr.listening { accent } else { border }).bg(t.background)
+                        .child(div().flex_1().min_w_0().flex().text_sm().child(text).child(div().w(px(1.5)).h(px(16.0)).bg(fg)))
+                        .when(pr.listening, |d| d.child(listening)))
+                };
                 let mut chips = div().absolute().left_4().bottom_3().right_4().flex().flex_wrap().gap_2();
                 for (k, (what, when)) in pr.did.iter().enumerate() {
                     let fresh = k + 1 == pr.did.len() && now - when < 2.0;
@@ -315,12 +348,13 @@ impl Render for Stage {
             area = area.child(at(r.x, r.y, d, d).rounded_full().border_2().border_color(c.opacity(1.0 - age)));
         }
         if cursor && pr.complete.is_none() {
-            area = area.child(at(cx_, cy_, 16.0, 16.0).rounded_full().border_2().border_color(gpui::white()).bg(accent).shadow_md());
+            let c = 16.0 / k.sqrt(); // grows more slowly than the screen
+            area = area.child(at(cx_, cy_, c, c).rounded_full().border_2().border_color(gpui::white()).bg(accent).shadow_md());
         }
         if let Some(what) = &pr.complete {
             // What just happened, over a dimmed screen so what changed still shows through.
             area = area.child(div().absolute().inset_0().bg(t.background.opacity(0.6)).flex().items_center().justify_center()
-                .child(div().max_w(px(p::W - 64.0)).flex().flex_col().items_center().gap_2().px_6().py_4().rounded_lg()
+                .child(div().max_w(px(k * p::W - 64.0)).flex().flex_col().items_center().gap_2().px_6().py_4().rounded_lg()
                     .bg(t.popover).border_1().border_color(accent).shadow_lg()
                     .child(div().flex().items_center().gap_2().text_color(accent).text_lg().font_weight(FontWeight::SEMIBOLD)
                         .child(div().size(px(26.0)).rounded_full().bg(accent).text_color(t.primary_foreground).flex().items_center().justify_center().text_sm().child("✓"))
@@ -329,7 +363,10 @@ impl Render for Stage {
         }
         div().flex().flex_col().gap_1()
             .child(area)
-            .child(div().text_xs().text_color(muted).child("Practice screen: only your hands move things here, not the mouse or trackpad."))
+            .child(div().text_xs().text_color(muted).child(match pr.real_dictation {
+                true if pr.task == Task::Act => "Practice screen: only your hands move things here. Dictation is real, so what you say lands in the text box.",
+                _ => "Practice screen: only your hands move things here, not the mouse or trackpad.",
+            }))
             .into_any_element()
     }
 }
