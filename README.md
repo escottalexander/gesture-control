@@ -10,7 +10,10 @@ Intel Macs aren't supported: MediaPipe no longer ships its library for them.
 
 On a Mac:
 
+    brew trust --tap escottalexander/tap
     brew install --cask escottalexander/tap/gesture-control
+
+Newer Homebrew only loads taps you have trusted, hence the first line.
 
 Windows and Linux builds are attached to each [release](https://github.com/escottalexander/gesture-control/releases):
 unzip or untar it and run `gesture-control`. MediaPipe and the models sit next to it.
