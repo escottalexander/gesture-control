@@ -1,12 +1,14 @@
 use gesture_core::{config::*, controller::*, custom::*, keys, poses::*, recognizer::*};
 
 const ASPECT: f32 = 4.0 / 3.0;
-const BRAVE: &str = "com.brave.Browser";
+const BROWSER: &str = "com.example.browser";
+/// Stands in for any app with its own setup: number gestures pick a tab or conversation by shortcut.
+const APP: &str = "com.example.app";
 
 /// A drawn upright hand. `fingers` lists the raised ones: t, i, m, r, p.
 #[derive(Clone, Copy)]
-struct H { fingers: &'static str, x: f32, y: f32, size: f32, pinch: bool, thumb: bool, /** upside down */ down: bool, /** pinky tip on the pinch */ touch: bool, /** middle tip on the pinch */ middle: bool, /** every fingertip on the thumb */ bunch: bool, /** palm to the floor, fingers towards the camera */ level: bool, /** index pointing at the camera, leaning this far (down positive), the rest curled */ point: Option<f32> }
-const PALM: H = H { fingers: "timrp", x: 0.5, y: 0.6, size: 0.2, pinch: false, thumb: false, down: false, touch: false, middle: false, bunch: false, level: false, point: None };
+struct H { fingers: &'static str, x: f32, y: f32, size: f32, pinch: bool, thumb: bool, /** upside down */ down: bool, /** pinky tip on the pinch */ touch: bool, /** middle tip on the pinch */ middle: bool, /** every fingertip on the thumb */ bunch: bool, /** palm to the floor, fingers towards the camera */ level: bool, /** index pointing at the camera, leaning this far (down positive), the rest curled */ point: Option<f32>, /** thumb pointing to your left */ left: bool }
+const PALM: H = H { fingers: "timrp", x: 0.5, y: 0.6, size: 0.2, pinch: false, thumb: false, down: false, touch: false, middle: false, bunch: false, level: false, point: None, left: false };
 const LEVEL: H = H { level: true, ..PALM };
 fn level_at(x: f32, y: f32) -> H { H { x, y, ..LEVEL } }
 const BUNCH: H = H { fingers: "", bunch: true, ..PALM };
@@ -23,7 +25,8 @@ impl H {
             let ys = if self.fingers.contains(letter) { [-0.5, -0.9, -1.15, -1.4] } else { [-0.5, -0.75, -0.4, -0.2] };
             for (k, dy) in ys.into_iter().enumerate() { p[5 + 4 * n + k] = (dx, dy) }
         }
-        let thumb = if self.thumb { [(-0.3, 0.1), (-0.4, -0.4), (-0.4, -0.9), (-0.4, -1.3)] }
+        let thumb = if self.left { [(-0.3, 0.2), (-0.6, 0.1), (-0.9, 0.05), (-1.2, 0.0)] }
+            else if self.thumb { [(-0.3, 0.1), (-0.4, -0.4), (-0.4, -0.9), (-0.4, -1.3)] }
             else if self.fingers.contains('t') { [(-0.3, 0.3), (-0.5, 0.1), (-0.75, -0.1), (-1.0, -0.3)] }
             else { [(-0.3, 0.3), (-0.4, 0.1), (-0.3, -0.1), (-0.1, -0.2)] };
         p[1..5].copy_from_slice(&thumb);
@@ -75,13 +78,19 @@ impl Player {
         // Finger counts keep their own gestures here; scrolling has its own tests.
         let mut config = Config::default();
         config.controls.scroll_with = ScrollWith::Off;
+        config.apps.push(new_app(BROWSER, "Browser", starter("browser")));
+        let mut app = new_app(APP, "App", None);
+        for (g, a) in [(Gesture::One, "keys cmd+1"), (Gesture::Two, "keys cmd+2"), (Gesture::SwipeLeft, "keys alt+up"), (Gesture::SwipeRight, "keys alt+down")] {
+            app.gestures.insert(g, a.parse().unwrap());
+        }
+        config.apps.push(app);
         let mut c = Controller::new(config);
-        c.set_front_app(GHOSTEX, "Ghostex");
-        Player { face: Some(face(0.0)), scene: Scene::default(), c, now: 100.0, events: vec![], log: vec![], front: GHOSTEX.into() }
+        c.set_front_app(APP, "App");
+        Player { face: Some(face(0.0)), scene: Scene::default(), c, now: 100.0, events: vec![], log: vec![], front: APP.into() }
     }
     fn awake() -> Player {
         let mut p = Player::new();
-        p.hold(0.8, PALM);
+        p.hold(1.2, PALM);
         assert_eq!(p.events, [Event::Wake]);
         p.events.clear();
         p
@@ -107,11 +116,6 @@ impl Player {
         for e in effects {
             let reply = match &e {
                 Effect::Sound(_) => continue,
-                Effect::ListSessions => { // not logged
-                    let list = (1..=5).map(|i| Session { id: format!("r{i}"), title: format!("S{i}") }).collect();
-                    self.c.on_reply(Reply::Sessions(Ok(list)));
-                    continue;
-                }
                 Effect::DictateStart => Some(Reply::DictateStarted(Ok(()))),
                 Effect::DictateStop => Some(Reply::Pasted(Ok(()))),
                 Effect::OpenApp(b) => { let b = b.clone(); self.front(&b); None }
@@ -153,7 +157,7 @@ fn only_a_still_palm_wakes() {
     for h in [FIST, up("i"), THUMB, PINCH] { p.hold(1.0, h); p.gone(0.5) }
     p.slide(1.5, (0.1, 0.6), (0.9, 0.6)); p.gone(0.5);
     assert_eq!(p.events, []);
-    p.hold(0.8, PALM);
+    p.hold(1.2, PALM);
     assert_eq!(p.events, [Event::Wake]);
     p.gone(60.0); // stays on
     assert_eq!(p.events, [Event::Wake]);
@@ -186,12 +190,12 @@ fn lowering_the_hand_or_walking_is_not_a_swipe() {
 
 #[test]
 fn pick_dictate_then_thumbs_up_presses_return() {
-    // Hex pastes into the picked session's box, like dictating by hand; thumbs up then presses Return there.
+    // Dictation pastes into the picked conversation's box, like dictating by hand; thumbs up then presses Return there.
     let mut p = Player::awake();
     p.hold(0.7, up("im")); p.dictate();
-    assert_eq!(p.log, [Effect::FocusSession("r2".into()), Effect::DictateStart, Effect::DictateStop]);
+    assert_eq!(p.log, [Effect::Keys("cmd+2".into()), Effect::DictateStart, Effect::DictateStop]);
     p.hold(1.0, THUMB);
-    assert_eq!(p.keys(), ["return"], "{:?}", p.log);
+    assert_eq!(p.keys(), ["cmd+2", "return"], "{:?}", p.log);
 }
 
 #[test]
@@ -205,7 +209,7 @@ fn finger_on_chin_records_until_it_leaves() {
     assert_eq!(p.log, [Effect::DictateStart, Effect::DictateStop]);
     // Held somewhere else, one finger is just one finger.
     p.log.clear(); p.hold(0.7, H { y: 0.6, x: 0.8, ..CHIN });
-    assert_eq!(p.log, [Effect::FocusSession("r1".into())]);
+    assert_eq!(p.log, [Effect::Keys("cmd+1".into())]);
     // Nothing happens while asleep, and a touch is too short to keep.
     let mut p = Player::new();
     p.hold(2.0, CHIN);
@@ -249,13 +253,13 @@ fn looking_away_pauses() {
     p.face = None; p.hold(2.0, up("im")); // turned so far the face is lost
     assert_eq!(p.log, []);
     p.face = Some(face(0.1)); p.gone(0.2); p.hold(0.8, up("im"));
-    assert_eq!(p.log, [Effect::FocusSession("r2".into())]);
+    assert_eq!(p.log, [Effect::Keys("cmd+2".into())]);
     // Never mid-dictation, and never just because the face can't be seen.
     p.log.clear(); p.gone(0.5); p.face = Some(face(0.0)); p.hold(1.0, CHIN); p.face = Some(face(0.8)); p.hold(0.3, CHIN);
     assert!(p.c.is_recording());
     let mut p = Player::awake();
     p.face = None; p.gone(5.0); p.hold(0.8, up("im"));
-    assert_eq!(p.log, [Effect::FocusSession("r2".into())]);
+    assert_eq!(p.log, [Effect::Keys("cmd+2".into())]);
 }
 
 #[test]
@@ -329,18 +333,18 @@ fn gestures_can_be_switched_off_or_timed() {
     p.hold(1.5, up("im")); p.hold(0.3, up("tp")); p.hold(0.9, up("i")); p.hold(0.3, up("tp"));
     assert_eq!(p.log, []);
     p.hold(1.4, up("i"));
-    assert_eq!(p.log, [Effect::FocusSession("r1".into())]);
+    assert_eq!(p.log, [Effect::Keys("cmd+1".into())]);
 }
 
 #[test]
 fn your_version_of_a_built_in_gesture() {
-    // A sideways thumbs up, recorded as index and little finger here because it's easy to draw.
-    let (mut c, notes) = record(Parts::OneHand, Kind::Hold, &[], |_, _| hands(up("ip"), None));
+    // A sideways thumbs up, recorded as middle and little finger here because it's easy to draw.
+    let (mut c, notes) = record(Parts::OneHand, Kind::Hold, &[], |_, _| hands(up("mp"), None));
     c.replaces = Some(Gesture::ThumbsUp);
     assert!(notes.is_empty());
     let mut p = Player::awake();
     configure(&mut p, |cfg| cfg.custom = vec![c]);
-    p.front(BRAVE); p.hold(1.2, up("ip"));
+    p.front(BROWSER); p.hold(1.2, up("mp"));
     assert_eq!(p.keys(), ["return"]);
     configure(&mut p, |cfg| { cfg.tweaks.insert(Gesture::ThumbsUp, Tweak { only_mine: true, ..Tweak::default() }); });
     p.log.clear(); p.hold(0.4, up("tp")); p.hold(1.5, THUMB);
@@ -358,7 +362,7 @@ fn other_gestures_can_turn_on_and_move_the_cursor() {
     p.hold(0.5, H { y: 0.6, ..up("im") });
     for k in 0..20 { p.step(Some(H { x: 0.5 + 0.01 * k as f32, ..up("im") })) }
     p.hold(0.4, up("tp"));
-    assert!(p.log.iter().any(|e| matches!(e, Effect::MoveCursor { .. })) && !p.log.iter().any(|e| matches!(e, Effect::FocusSession(_))));
+    assert!(p.log.iter().any(|e| matches!(e, Effect::MoveCursor { .. })) && !p.log.iter().any(|e| matches!(e, Effect::Keys(k) if k.starts_with("cmd+"))));
     // Any gesture can turn it off instead of curling a palm.
     configure(&mut p, |c| { c.controls.curl_off = false; c.everywhere.insert(Gesture::ThumbsDown, Action::TurnOff); });
     p.hold(0.6, PALM); p.hold(0.7, FIST);
@@ -370,8 +374,8 @@ fn other_gestures_can_turn_on_and_move_the_cursor() {
 #[test]
 fn modifier_hand_changes_what_gestures_do() {
     let mut p = Player::awake();
-    p.front(BRAVE); p.gone(0.5);
-    configure(&mut p, |c| { c.apps[1].modified.insert(Gesture::One, "keys cmd+t".parse().unwrap()); });
+    p.front(BROWSER); p.gone(0.5);
+    configure(&mut p, |c| { c.apps[0].modified.insert(Gesture::One, "keys cmd+t".parse().unwrap()); });
     p.hold2(0.4, H { x: 0.3, ..up("tp") }, H { x: 0.75, ..FIST }); p.hold2(0.9, H { x: 0.3, ..up("i") }, H { x: 0.75, ..FIST });
     assert_eq!(p.keys(), ["cmd+t"]);
     p.gone(0.6); p.hold(0.9, H { x: 0.3, ..up("i") });
@@ -468,7 +472,7 @@ fn fist_and_swipe_moves_between_desktops() {
 #[test]
 fn combos() {
     let mut p = Player::awake();
-    p.front(BRAVE);
+    p.front(BROWSER);
     configure(&mut p, |c| c.combos.push(Combo { first: Gesture::One, then: Gesture::ThumbsDown, action: "keys cmd+w".parse().unwrap() }));
     p.hold(0.7, up("i")); p.hold(0.2, up("tp")); p.hold(1.0, H { down: true, ..THUMB }); p.hold(0.3, up("tp"));
     assert_eq!(p.keys(), ["cmd+w"]);
@@ -576,8 +580,8 @@ fn hands(a: H, b: Option<H>) -> Scene { let mut s = Scene::of_hand(Some(a.hand()
 
 #[test]
 fn your_own_held_gesture() {
-    // Index and little finger up isn't one of the built-in ones.
-    let (c, notes) = record(Parts::OneHand, Kind::Hold, &[], |n, _| hands(H { size: 0.18 + 0.01 * n as f32, ..up("ip") }, None));
+    // Middle and little finger up isn't one of the built-in ones.
+    let (c, notes) = record(Parts::OneHand, Kind::Hold, &[], |n, _| hands(H { size: 0.18 + 0.01 * n as f32, ..up("mp") }, None));
     assert_eq!(notes, [""; 0]);
     for h in [PALM, FIST, THUMB, PINCH, up("i"), up("im"), up("imr"), up("imrp")] { assert!(c.pose_score(&hands(h, None)).unwrap() > 1.0) }
     let mut p = Player::awake();
@@ -585,12 +589,12 @@ fn your_own_held_gesture() {
     cfg.everywhere.insert(Gesture::Custom(1), "record".parse().unwrap());
     cfg.custom = vec![c.clone()];
     p.c.set_config(cfg);
-    p.hold(2.0, H { x: 0.3, ..up("ip") }); p.gone(1.0);
+    p.hold(2.0, H { x: 0.3, ..up("mp") }); p.gone(1.0);
     assert_eq!(p.log, [Effect::DictateStart, Effect::DictateStop]);
     // Remaking a built-in one, or the same one again, says so.
     let (_, notes) = record(Parts::OneHand, Kind::Hold, &[], |_, _| hands(up("im"), None));
     assert!(notes[0].contains("two fingers"));
-    let (_, notes) = record(Parts::OneHand, Kind::Hold, &[c], |_, _| hands(up("ip"), None));
+    let (_, notes) = record(Parts::OneHand, Kind::Hold, &[c], |_, _| hands(up("mp"), None));
     assert!(notes[0].contains("Mine"));
 }
 
@@ -623,6 +627,8 @@ fn your_own_movement() {
         let mut p = Player::awake();
         let mut cfg = p.c.config.clone();
         cfg.everywhere.insert(Gesture::Custom(1), "keys cmd+k".parse().unwrap());
+        cfg.apps.clear(); // only the drawn movement presses keys here, not a swipe along the way
+        for g in [Gesture::SwipeLeft, Gesture::SwipeRight, Gesture::SwipeUp, Gesture::SwipeDown] { cfg.everywhere.remove(&g); }
         cfg.custom = vec![c.clone()];
         p.c.set_config(cfg);
         p.hold(0.3, circle(0.0, size, way));
@@ -657,19 +663,20 @@ fn a_movement_survives_losing_the_hand_in_front_of_your_face() {
 #[test]
 fn return_only_goes_to_the_app_that_got_the_paste() {
     let mut p = Player::awake();
-    p.front(BRAVE); p.dictate();
+    p.front(BROWSER); p.dictate();
     assert_eq!(p.log, [Effect::DictateStart, Effect::DictateStop]);
     p.front("com.apple.mail"); p.hold(1.0, THUMB);
     assert_eq!(p.keys(), [""; 0]);
-    p.front(BRAVE); p.hold(0.4, up("tp")); p.hold(1.0, THUMB);
+    p.front(BROWSER); p.hold(0.4, up("tp")); p.hold(1.0, THUMB);
     assert_eq!(p.keys(), ["return"]);
 }
 
 #[test]
 fn gestures_follow_the_app_in_front() {
     let mut p = Player::awake();
+    configure(&mut p, |c| { c.everywhere.insert(Gesture::SwipeDown, Action::OpenApp(BROWSER.into())); });
     p.hold(0.5, level_at(0.5, 0.5)); p.slide_as(LEVEL, 0.25, (0.5, 0.5), (0.5, 0.8)); p.hold(0.4, level_at(0.5, 0.8));
-    assert_eq!(p.log, [Effect::OpenApp(BRAVE.into())]);
+    assert_eq!(p.log, [Effect::OpenApp(BROWSER.into())]);
     p.hold(1.2, PALM); p.slide(0.25, (0.5, 0.6), (0.8, 0.6)); p.hold(0.3, at(0.8, 0.6)); p.hold(0.7, up("i"));
     assert_eq!(p.keys(), ["ctrl+tab", "cmd+l"]);
     // An app with no setup of its own still gets the shared gestures, and nothing else.
@@ -680,12 +687,13 @@ fn gestures_follow_the_app_in_front() {
 #[test]
 fn config_round_trips_and_rejects_mistakes() {
     let mut c = Config::default();
+    c.apps = vec![new_app("com.example.app", "App", None), new_app(BROWSER, "Browser", starter("browser"))];
     c.apps[0].gestures.insert(Gesture::One, Action::Steps(vec![Action::Keys("cmd+k".into()), Action::Type("a, b".into())]));
     c.apps[1].gestures.insert(Gesture::SwipeUp, Action::Nothing);
     let text = toml::to_string_pretty(&c).unwrap();
     assert_eq!(Config::parse(&text).unwrap(), c);
-    assert_eq!(c.action(BRAVE, Gesture::SwipeUp), None);
-    assert!(c.action("COM.BRAVE.browser", Gesture::SwipeDown).is_some());
+    assert_eq!(c.action(BROWSER, Gesture::SwipeUp), None);
+    assert!(c.action("COM.BROWSER.browser", Gesture::SwipeDown).is_some());
     assert_eq!(Config::parse("").unwrap(), Config::default());
     for bad in ["[everywhere]\n\"swipe up\" = \"record\"", "[everywhere]\nwave = \"send\"",
                 "[everywhere]\n\"thumbs up\" = \"keys cmd+banana\"", "[everywhere]\n\"thumbs up\" = \"dance\""] {
@@ -706,7 +714,7 @@ fn a_broken_settings_file_is_an_error_not_a_reset() {
     let dir = std::env::temp_dir().join(format!("gesture-test-{}", std::process::id()));
     let path = dir.join("config.toml");
     assert_eq!(Config::load(&path).unwrap(), Config::default());
-    let (own, _) = record(Parts::OneHand, Kind::Hold, &[], |_, _| hands(up("ip"), None));
+    let (own, _) = record(Parts::OneHand, Kind::Hold, &[], |_, _| hands(up("mp"), None));
     let mut c = Config { custom: vec![own], ..Config::default() };
     c.everywhere.insert(Gesture::Custom(1), "keys cmd+k".parse().unwrap());
     c.save(&path).unwrap();
@@ -721,7 +729,8 @@ fn older_settings_gain_the_new_gestures_once() {
     let c = Config::parse("[everywhere]\n\"thumbs up\" = \"keys cmd+k\"").unwrap();
     assert_eq!(c.everywhere.get(&Gesture::Chin), Some(&Action::Record));
     let c = Config::parse("version = 1\n[everywhere]\n\"thumbs up\" = \"keys cmd+k\"").unwrap();
-    assert_eq!(c.everywhere.len(), 1);
+    assert_eq!(c.everywhere.len(), 3, "only the editing gestures, which came later");
+    assert_eq!(c.everywhere.get(&Gesture::ThumbLeft), Some(&"keys backspace".parse().unwrap()));
     // The old ring-flick default becomes touching the pinky, once.
     assert_eq!(Config::parse("version = 1\nclick_finger = \"ring\"").unwrap().click_finger, ClickFinger::Touch);
     assert_eq!(Config::parse("version = 2\nclick_finger = \"ring\"").unwrap().click_finger, ClickFinger::Ring);
@@ -734,7 +743,7 @@ fn older_settings_gain_the_new_gestures_once() {
         [everywhere]\n\"three fingers\" = \"keys cmd+k\"\n\"thumbs up\" = \"hold space\"\n\
         [[combos]]\nfirst = \"four fingers\"\nthen = \"one finger\"\naction = \"keys cmd+w\"").unwrap();
     assert_eq!(c.controls.cursor, None);
-    assert!(c.combos.is_empty() && c.everywhere.len() == 1 + 3);
+    assert!(c.combos.is_empty() && c.everywhere.len() == 1 + 3 + 2);
     assert_eq!(c.everywhere.get(&Gesture::ThumbsUp), Some(&Action::Keys("space".into())));
 }
 
@@ -762,7 +771,7 @@ fn every_gesture_has_a_demonstration_that_fits() {
     let all = [Gesture::SwipeLeft, Gesture::SwipeRight, Gesture::SwipeUp, Gesture::SwipeDown, Gesture::One, Gesture::Two,
                Gesture::ThumbsUp, Gesture::ThumbsDown, Gesture::Chin, Gesture::BothPalms];
     let basics = [Basic::TurnOn, Basic::TurnOff, Basic::Cursor, Basic::Click(ClickFinger::Touch), Basic::Click(ClickFinger::Ring), Basic::RightClick, Basic::TwoHands,
-                  Basic::Scroll(ScrollWith::Point), Basic::Scroll(ScrollWith::TwoFingers), Basic::Scroll(ScrollWith::OneFinger), Basic::Scroll(ScrollWith::Fingertips)];
+                  Basic::Scroll(ScrollWith::Point)];
     let shows = all.iter().map(|g| Box::new(move |t| demo::gesture(*g, None, t)) as Box<dyn Fn(f32) -> demo::Demo>)
         .chain(basics.iter().map(|b| Box::new(move |t| demo::basic(*b, t)) as Box<dyn Fn(f32) -> demo::Demo>));
     for show in shows {
@@ -825,7 +834,7 @@ fn middle_finger_on_the_pinch_right_clicks() {
 fn a_raised_hand_turns_on_thumb_out_or_in() {
     for hand in [PALM, up("imrp")] {
         let mut p = Player::new();
-        p.hold(0.8, hand);
+        p.hold(1.2, hand);
         assert_eq!(p.events, [Event::Wake], "{:?}", hand.fingers);
         // And curling it into a fist turns off again.
         p.hold(0.6, hand); p.hold(0.8, FIST);
@@ -838,12 +847,12 @@ fn redoing_one_try_keeps_the_others() {
     let mut r = Recorder::new("Mine", Parts::OneHand, Kind::Hold);
     let mut now = 0.0;
     let mut run = |r: &mut Recorder, h: H| { while !r.done() { now += 1.0 / 30.0; r.update(&hands(h, None), now); assert!(now < 60.0) } };
-    run(&mut r, up("ip"));
+    run(&mut r, up("mp"));
     assert_eq!(r.tries().len(), TRIES);
     let first = r.tries()[0].clip.len();
     r.redo(1);
     assert!(!r.done() && r.tries().len() == TRIES - 1);
-    run(&mut r, up("ip"));
+    run(&mut r, up("mp"));
     assert_eq!(r.tries().len(), TRIES);
     assert_eq!(r.tries()[0].clip.len(), first);
     assert!(r.finish(1, &[]).is_some());
@@ -861,7 +870,7 @@ fn a_tilted_count_gets_a_hint() {
 
 #[test]
 fn nearly_doing_your_gesture_says_so() {
-    let (mut c, _) = record(Parts::OneHand, Kind::Hold, &[], |n, _| hands(H { size: 0.18 + 0.01 * n as f32, ..up("ip") }, None));
+    let (mut c, _) = record(Parts::OneHand, Kind::Hold, &[], |n, _| hands(H { size: 0.18 + 0.01 * n as f32, ..up("mp") }, None));
     // A version that's close, but just outside what counts.
     let (near, score) = ["tip", "imp", "ipr", "i", "p"].into_iter().map(up)
         .filter_map(|h| c.pose_score(&hands(h, None)).map(|s| (h, s))).find(|(_, s)| *s > 0.05).expect("a near version");
@@ -876,48 +885,13 @@ fn nearly_doing_your_gesture_says_so() {
 fn scrolling(style: ScrollWith) -> Player {
     let mut p = Player::awake();
     p.c.config.controls.scroll_with = style;
-    p.c.set_front_app(BRAVE, "Brave");
+    p.c.set_front_app(BROWSER, "Brave");
     p
 }
 fn scrolled(p: &Player, from: usize) -> f32 {
     p.log[from..].iter().map(|e| if let Effect::Scroll(v) = e { *v } else { 0.0 }).sum()
 }
 fn did_anything(p: &Player) -> bool { p.events.iter().any(|e| matches!(e, Event::Do(_) | Event::Click(_) | Event::RightClick | Event::Grab)) }
-
-#[test]
-fn joystick_styles_scroll_in_every_app() {
-    for (style, h) in [(ScrollWith::Fingertips, BUNCH), (ScrollWith::OneFinger, H { x: 0.25, ..up("i") })] {
-        for app in [BRAVE, "com.apple.mail"] {
-            let mut p = scrolling(style);
-            p.front(app);
-            p.hold(0.6, H { x: 0.25, y: 0.6, ..h });
-            assert!(!p.log.iter().any(|e| matches!(e, Effect::Scroll(_))), "nothing until the hand moves");
-            let before = p.log.len();
-            p.hold(0.5, H { x: 0.25, y: 0.8, ..h });
-            assert_eq!(p.log[before], Effect::PointAtFrontWindow);
-            assert!(p.log.len() > before + 3 && p.log[before + 1..].iter().all(|e| matches!(e, Effect::Scroll(v) if *v < 0.0)));
-            let before = p.log.len();
-            p.hold(0.5, H { x: 0.25, y: 0.4, ..h });
-            assert!(scrolled(&p, before) > 0.0);
-            assert!(!did_anything(&p), "{style:?} {:?}", p.events);
-        }
-    }
-}
-
-#[test]
-fn two_fingers_drag_the_page_both_ways() {
-    let mut p = scrolling(ScrollWith::TwoFingers);
-    p.hold(0.5, H { x: 0.25, y: 0.6, ..H { x: 0.25, ..up("im") } });
-    assert!(!p.log.iter().any(|e| matches!(e, Effect::Scroll(_))), "holding still is no scrolling, and no gesture");
-    let before = p.log.len();
-    p.slide_as(H { x: 0.25, ..up("im") }, 0.4, (0.25, 0.6), (0.25, 0.4));
-    let up_by = scrolled(&p, before);
-    assert!(up_by < -50.0, "hand up scrolls down, like a phone: {up_by}");
-    let before = p.log.len();
-    p.slide_as(H { x: 0.25, ..up("im") }, 0.4, (0.25, 0.4), (0.25, 0.6)); p.hold(0.3, H { x: 0.25, y: 0.6, ..H { x: 0.25, ..up("im") } });
-    assert!(scrolled(&p, before) > 50.0);
-    assert!(!did_anything(&p), "{:?}", p.events);
-}
 
 fn pointing(lean: f32) -> H { H { x: 0.25, fingers: "", point: Some(lean), ..PALM } }
 
@@ -1032,17 +1006,32 @@ fn the_tutorial_follows_your_setup() {
     assert!(!fewer.contains(&Step::Scroll) && !fewer.contains(&Step::RightClick) && !fewer.contains(&Step::Gesture(Gesture::ThumbsDown)));
     assert!(Step::Gesture(Gesture::SwipeLeft).done_by(&Event::Do(Gesture::SwipeLeft)));
     assert!(!Step::Gesture(Gesture::SwipeLeft).done_by(&Event::Do(Gesture::SwipeRight)));
-    assert!(Step::Scroll.done_by(&Event::ScrollBy(0.1)) && Step::TurnOn.done_by(&Event::Wake));
+    assert!(Step::Scroll.done_by(&Event::Scroll(0.1)) && Step::TurnOn.done_by(&Event::Wake));
     for s in all { assert!(!s.demo(&c, 0.5).caption.is_empty(), "{s:?}") }
 }
 
 
 #[test]
 fn dictation_can_drive_any_app() {
-    let c = Config::parse("hex_path = \"/x/hex\"\n[dictation]\nwith = \"keys\"\nkeys = \"right option\"\nhold = true").unwrap();
-    assert_eq!((c.hex_path.as_str(), c.dictation.with, c.dictation.keys.as_str(), c.dictation.hold), ("/x/hex", gesture_core::config::DictateWith::Keys, "right option", true));
+    use gesture_core::config::DictateWith;
+    let c = Config::parse("version = 4\n[dictation]\nwith = \"keys\"\nkeys = \"right option\"\nhold = true").unwrap();
+    assert_eq!((c.dictation.with, c.dictation.keys.as_str(), c.dictation.hold), (DictateWith::Keys, "right option", true));
     assert_eq!(c.dictation.cancel_keys, "escape");
-    assert_eq!(Config::default().dictation.with, gesture_core::config::DictateWith::Hex, "Hex stays the default");
+    // Nothing is set up until you choose your app's shortcut, so a new user is asked.
+    let fresh = Config::default();
+    assert!(!fresh.dictation.is_set_up() && fresh.dictation.with == DictateWith::Keys && fresh.dictation.app() == "Dictation");
+    // Hex used to be built in: an older file now runs Hex's command line, which works the same.
+    let old = Config::parse("version = 3\nhex_path = \"/x/hex\"\npinned_sessions = [\"a\"]\n[dictation]\nwith = \"hex\"").unwrap();
+    assert_eq!((old.dictation.with, old.dictation.start.as_str(), old.dictation.cancel.as_str(), old.dictation.app()),
+               (DictateWith::Commands, "/x/hex dictation start", "/x/hex dictation cancel", "Hex"));
+    assert!(old.dictation.is_set_up());
+    let spaced = Config::parse("version = 2\nhex_path = \"/My Apps/hex\"").unwrap();
+    assert_eq!(spaced.dictation.stop, "'/My Apps/hex' dictation stop");
+    // Ghostex sessions were built in too: older setups drop them and keep everything else.
+    let sessions = Config::parse("version = 3\n[[apps]]\nname = \"Ghostex\"\nbundle_id = \"com.madda.ghostex.host\"\n[apps.gestures]\n\"swipe left\" = \"previous session\"\n\"one finger\" = \"session 1\"\n\"two fingers\" = \"keys cmd+2\"").unwrap();
+    assert_eq!(sessions.apps[0].gestures.len(), 1);
+    // Nothing is built in for particular apps any more.
+    assert!(fresh.apps.is_empty() && !fresh.everywhere.values().any(|a| matches!(a, Action::OpenApp(_))));
     use gesture_core::keys::valid;
     assert!(valid("alt+space").is_ok() && valid("Right Option").is_ok() && valid("right_cmd").is_ok() && valid("fn").is_ok() && valid("f18").is_ok());
     assert!(valid("right banana").is_err());
@@ -1080,4 +1069,281 @@ fn turning_your_head_moves_the_cursor_when_asked() {
     p.hold(0.5, PALM); p.log.clear();
     for k in 0..=20 { p.face = Some(face(0.1 * k as f32)); p.step(Some(PALM)) }
     assert_eq!(moved(&p), 0.0);
+}
+
+#[test]
+fn only_a_hand_held_straight_up_and_still_turns_on() {
+    let mut p = Player::new();
+    p.hold(0.9, PALM); p.gone(1.0); // not long enough
+    for _ in 0..4 { p.slide(0.5, (0.5, 0.6), (0.6, 0.6)); p.slide(0.5, (0.6, 0.6), (0.5, 0.6)); } // wiping
+    p.gone(1.0);
+    assert_eq!(p.events, []);
+    // Leaning 30 degrees, held still for a long time: a hand at your face, not a raised one.
+    let lean = |deg: f32| {
+        let (mut h, (s, c)) = (PALM.hand(), deg.to_radians().sin_cos());
+        let o = h.pts[0];
+        for q in &mut h.pts { let (x, y) = (q.0 - o.0, q.1 - o.1); *q = (o.0 + x * c - y * s, o.1 + x * s + y * c) }
+        Scene::of_hand(Some(h))
+    };
+    for (deg, on) in [(30.0, false), (-30.0, false), (12.0, true)] {
+        let mut r = Recognizer::new(Timing::default(), Motion::default());
+        for i in 0..60 { r.update(&lean(deg), 100.0 + i as f64 / 30.0); }
+        assert_eq!(r.awake, on, "{deg}");
+    }
+    p.hold(1.2, PALM);
+    assert_eq!(p.events, [Event::Wake]);
+    // Older files move up to the full second, but keep a longer one.
+    let hold = |t: &str| Config::parse(t).unwrap().timing.wake_hold;
+    assert_eq!((hold("version = 2\n[timing]\nwake_hold = 0.5"), hold("version = 2\n[timing]\nwake_hold = 1.4"), hold("version = 3\n[timing]\nwake_hold = 0.5")), (1.0, 1.4, 0.5));
+}
+
+/// A fist held at the side as the camera really sees it: now and then misread or lost for a moment.
+fn shaky_fist(k: usize) -> Option<H> {
+    let fist = H { x: 0.85, ..FIST };
+    match k % 9 { 3 => Some(H { fingers: "p", ..fist }), 4 => Some(H { thumb: true, ..fist }), 7 => Some(H { fingers: "i", ..fist }), 8 => None, _ => Some(fist) }
+}
+
+#[test]
+fn the_modifier_hand_survives_misreads() {
+    // Started at every point of the cycle, the fist up first and then the other hand.
+    for start in 0..9 {
+        let mut p = Player::awake();
+        p.gone(0.5);
+        let mut k = start;
+        let mut step = |p: &mut Player, h: Option<H>| { let f = shaky_fist(k); k += 1; p.step2(h, f) };
+        for _ in 0..15 { step(&mut p, None) }
+        for _ in 0..18 { step(&mut p, Some(H { x: 0.15, ..PALM })) }
+        // The sweeping hand blurs away for a frame too.
+        for i in 0..=8 { step(&mut p, (i != 4).then_some(H { x: 0.15 + 0.3 * i as f32 / 8.0, ..PALM })) }
+        for _ in 0..15 { step(&mut p, Some(H { x: 0.45, ..PALM })) }
+        assert_eq!(p.keys(), ["ctrl+right"], "start {start}: {:?}", p.main_events());
+        assert!(p.c.rec.awake, "start {start}");
+        // Opened and lowered, the fist no longer counts.
+        p.gone(0.8);
+        assert!(!p.c.rec.modified);
+    }
+}
+
+#[test]
+fn the_modifier_hand_works_with_held_gestures_and_lets_go() {
+    for start in 0..9 {
+        let mut p = Player::awake();
+        p.front(BROWSER); p.gone(0.5);
+        configure(&mut p, |c| { c.apps[0].modified.insert(Gesture::One, "keys cmd+t".parse().unwrap()); });
+        for k in start..start + 45 { p.step2(Some(H { x: 0.3, ..up("i") }), shaky_fist(k)) }
+        assert_eq!(p.keys(), ["cmd+t"], "start {start}: {:?}", p.main_events());
+        // Opening the fist lets go at once, even with the hand still in view.
+        p.hold2(0.4, H { x: 0.3, ..FIST }, H { x: 0.85, ..PALM });
+        p.gone(0.6); p.hold(0.9, H { x: 0.3, ..up("i") });
+        assert_eq!(p.keys(), ["cmd+t", "cmd+l"], "start {start}");
+    }
+}
+
+const THUMB_LEFT: H = H { fingers: "", left: true, ..PALM };
+
+#[test]
+fn thumb_left_deletes_and_keeps_deleting_while_held() {
+    assert_eq!(THUMB_LEFT.hand().pose, Pose::ThumbLeft);
+    assert_eq!(up("ip").hand().pose, Pose::RockOn);
+    // A fist with the thumb across it, and thumbs up, are still themselves.
+    assert_eq!(FIST.hand().pose, Pose::Fist);
+    assert_eq!(THUMB.hand().pose, Pose::Thumb);
+    let mut p = Player::awake();
+    p.front(BROWSER);
+    p.hold(0.75, THUMB_LEFT);
+    assert_eq!(p.keys(), ["backspace"], "{:?}", p.main_events());
+    // Held, it repeats like the key, and stops the moment the thumb goes.
+    p.hold(1.0, THUMB_LEFT);
+    let held = p.keys().len();
+    assert!((6..=12).contains(&held), "{held}");
+    p.gone(1.0);
+    assert_eq!(p.keys().len(), held);
+    // Rock on selects everything.
+    p.log.clear(); p.hold(0.8, up("ip"));
+    assert_eq!(p.keys(), ["cmd+a"]);
+    assert_eq!(gesture_core::controller::describe(&"keys cmd+a".parse().unwrap()), "select all");
+    // Swipes never repeat, even set to backspace.
+    configure(&mut p, |c| { c.apps[0].gestures.insert(Gesture::SwipeRight, "keys backspace".parse().unwrap()); });
+    p.log.clear(); p.gone(0.5);
+    p.hold(0.5, at(0.3, 0.6)); p.slide(0.25, (0.3, 0.6), (0.7, 0.6)); p.hold(1.5, H { fingers: "", ..at(0.7, 0.6) });
+    assert_eq!(p.keys(), ["backspace"], "{:?}", p.main_events());
+}
+
+#[test]
+fn a_try_can_be_trimmed_to_just_the_movement() {
+    // A sweep to the right, with the hand standing still for a while first.
+    let mut r = Recorder::new("Mine", Parts::OneHand, Kind::Move);
+    let mut now: f64 = 0.0;
+    while !r.done() {
+        now += 1.0 / 30.0;
+        let x = 0.3 + 0.4 * (((now % 2.0) - 0.8) / 0.8).clamp(0.0, 1.0) as f32;
+        r.update(&hands(H { x, ..up("i") }, None), now);
+        assert!(now < 90.0);
+    }
+    let (before, _) = r.finish(1, &[]).unwrap();
+    let frames = r.tries()[0].clip.len();
+    assert!(r.trim(0, frames - 1, 2).is_err() && r.trim(0, 0, frames).is_err() && r.trim(5, 0, 2).is_err());
+    assert!(r.trim(0, 0, 3).is_err(), "too short to be a movement");
+    let (a, b) = r.tries()[0].kept;
+    r.trim(0, a.saturating_sub(5), b).unwrap();
+    assert_eq!(r.tries()[0].kept, (a.saturating_sub(5), b));
+    let (after, _) = r.finish(1, &[]).unwrap();
+    assert_ne!(before.samples[0], after.samples[0]);
+    assert_eq!(before.samples[1..], after.samples[1..]);
+}
+
+#[test]
+fn practice_reach_press_menu_scroll() {
+    use gesture_core::controller::Effect;
+    use gesture_core::practice::{Practice, Task, SPOTS, FILE, PAGE, H, ROUNDS};
+    let go = |p: &mut Practice, to: (f32, f32), t: f64| { let (x, y) = p.cursor; p.apply(Effect::MoveCursor { x: to.0 - x, y: to.1 - y, dragging: false }, t); };
+
+    // Reaching: resting on each target in turn.
+    let mut p = Practice::new(Task::Reach);
+    for (k, s) in SPOTS.iter().enumerate() {
+        let t = k as f64;
+        go(&mut p, *s, t);
+        assert_eq!(p.rounds, k, "just arrived, not yet rested");
+        p.tick(t + 0.35);
+    }
+    assert!(p.rounds == ROUNDS && p.letting_go() && !p.finished, "all reached: now unpinch");
+    p.let_go();
+    assert!(p.finished);
+    // Letting go early does nothing; never letting go ends it after a while.
+    let mut p = Practice::new(Task::Reach);
+    p.let_go();
+    assert!(!p.finished);
+    for (k, s) in SPOTS.iter().enumerate() { go(&mut p, *s, k as f64); p.tick(k as f64 + 0.35); }
+    p.tick(4.0);
+    assert!(!p.finished);
+    p.tick(8.0);
+    assert!(p.finished);
+
+    // Clicking: misses don't count.
+    let mut p = Practice::new(Task::Press);
+    go(&mut p, (0.0, 0.0), 0.0);
+    p.apply(Effect::Click(1), 0.1);
+    assert_eq!(p.rounds, 0);
+    for (k, s) in SPOTS.iter().enumerate() { go(&mut p, *s, k as f64); p.apply(Effect::Click(1), k as f64 + 0.1); }
+    assert!(p.finished);
+
+    // A right click on the file opens its menu; a left click doesn't.
+    let mut p = Practice::new(Task::Menu);
+    go(&mut p, FILE, 0.0);
+    p.apply(Effect::Click(1), 0.1);
+    assert!(!p.finished);
+    p.apply(Effect::RightClick, 0.2);
+    assert!(p.finished && p.menu.is_some());
+
+    // Scrolling down (negative) to the bottom.
+    let mut p = Practice::new(Task::Scroll);
+    p.apply(Effect::Scroll(50.0), 0.0);
+    assert_eq!(p.scroll, 0.0, "can't scroll above the top");
+    for k in 0..100 { p.apply(Effect::Scroll(-30.0), k as f64 * 0.03); }
+    assert!(p.at_bottom && !p.finished && p.scroll == PAGE - H, "at the bottom: now scroll up");
+    for k in 0..100 { p.apply(Effect::Scroll(30.0), 3.0 + k as f64 * 0.03); }
+    assert!(p.finished && p.scroll == 0.0);
+}
+
+#[test]
+fn practice_text_box() {
+    use gesture_core::controller::{Effect, Reply};
+    use gesture_core::practice::{Practice, Task};
+    let mut p = Practice::new(Task::Act);
+    let start = p.text.clone();
+    p.apply(Effect::Keys("backspace".into()), 0.0);
+    assert_eq!(p.text, start[..start.len() - 1]);
+    p.apply(Effect::Keys("cmd+z".into()), 0.05);
+    assert_eq!(p.text, start, "undo puts the letter back");
+    p.apply(Effect::Keys("cmd+a".into()), 0.1);
+    assert!(p.selected);
+    p.apply(Effect::Keys("backspace".into()), 0.2);
+    assert!(p.text.is_empty() && !p.selected);
+    assert!(matches!(p.apply(Effect::DictateStart, 0.3), Some(Reply::DictateStarted(Ok(())))));
+    assert!(p.listening);
+    p.apply(Effect::DictateStop, 1.0);
+    assert!(p.tick(1.2).is_none());
+    assert!(matches!(p.tick(1.7), Some(Reply::Pasted(Ok(())))));
+    assert!(!p.text.is_empty());
+    p.apply(Effect::Keys("return".into()), 2.0);
+    assert!(p.text.is_empty() && p.sent.len() == 1);
+    p.apply(Effect::OpenApp("com.apple.Safari".into()), 2.1);
+    assert!(p.did.last().unwrap().0.starts_with("Open"));
+}
+
+#[test]
+fn practice_desktops_and_tabs() {
+    use gesture_core::config::{Action, Config, Gesture};
+    use gesture_core::controller::Effect;
+    use gesture_core::practice::{scene_for, Practice, Scene, Task, DESKTOPS};
+    let keys = |k: &str| Action::Keys(k.into());
+    assert_eq!(scene_for(Some(&keys("ctrl+right"))), Scene::Desktops);
+    assert_eq!(scene_for(Some(&keys("ctrl+shift+tab"))), Scene::Tabs);
+    assert_eq!(scene_for(Some(&keys("backspace"))), Scene::Text);
+    assert_eq!(scene_for(Some(&Action::Record)), Scene::Text);
+    assert_eq!(scene_for(Some(&Action::OpenApp("com.apple.Safari".into()))), Scene::Other);
+
+    // Previous desktop starts on the second, so there's somewhere to go.
+    let mut config = Config::default();
+    config.everywhere.insert(Gesture::SwipeRight, keys("ctrl+left"));
+    let mut p = Practice::new(Task::Act).for_gesture(Some(Gesture::SwipeRight), &config);
+    assert_eq!(p.desktop, 1);
+    p.apply(Effect::Keys("ctrl+left".into()), 1.0);
+    assert_eq!(p.desktop, 0);
+    p.apply(Effect::Keys("ctrl+left".into()), 2.0);
+    assert_eq!(p.desktop, 0, "no desktop before the first");
+    p.tick(3.0);
+    assert!((p.desktop_at() - 0.0).abs() < 1e-3, "settles after the bump");
+    for k in 0..5 { p.apply(Effect::Keys("ctrl+right".into()), 4.0 + k as f64); }
+    assert_eq!(p.desktop, DESKTOPS - 1);
+
+    p.apply(Effect::Keys("ctrl+tab".into()), 10.0);
+    assert_eq!(p.tab, 1);
+    p.apply(Effect::Keys("ctrl+shift+tab".into()), 10.1);
+    p.apply(Effect::Keys("ctrl+shift+tab".into()), 10.2);
+    assert_eq!(p.tab, 3, "tabs wrap around");
+}
+
+#[test]
+fn menu_shortcuts_read_as_keys() {
+    use gesture_core::keys::from_menu;
+    assert_eq!(from_menu("T", 0, None).as_deref(), Some("cmd+t"));
+    assert_eq!(from_menu("T", 1, None).as_deref(), Some("shift+cmd+t"));
+    assert_eq!(from_menu("\u{F702}", 2, None).as_deref(), Some("alt+cmd+left"));
+    assert_eq!(from_menu("", 8 | 4, Some(123)).as_deref(), Some("ctrl+left"), "by key code, without command");
+    assert_eq!(from_menu("\u{8}", 0, None).as_deref(), Some("cmd+backspace"));
+    assert_eq!(from_menu("☃", 0, None), None, "a key that can't be pressed");
+    // Starters fit any app, and the menu text round-trips through the key parser.
+    for s in STARTERS { assert!(!s.gestures().is_empty() && starter(s.id).is_some()) }
+    assert!(keys::parse("shift+cmd+t").is_ok());
+}
+
+#[test]
+fn shortcuts_read_the_same_on_every_system() {
+    use gesture_core::keys::{Os, desktop_moves, editing_for, named_for, parse_for, system_for};
+    // On Windows and Linux, cmd is Ctrl, so one setup works everywhere.
+    for os in [Os::Windows, Os::Linux] {
+        assert_eq!(parse_for("cmd+z", os).unwrap(), parse_for("ctrl+z", os).unwrap());
+        let c = parse_for("super+shift+s", os).unwrap();
+        assert!(c.sup && c.shift && !c.cmd && !c.ctrl);
+        assert!(parse_for("print", os).is_ok() && parse_for("insert", os).is_ok());
+    }
+    // On a Mac, super is Command, and there's no Print key.
+    assert_eq!(parse_for("super+k", Os::Mac).unwrap(), parse_for("cmd+k", Os::Mac).unwrap());
+    assert!(parse_for("print", Os::Mac).is_err());
+    assert_eq!(parse_for("ctrl+super+right", Os::Windows).unwrap().symbols_for(Os::Windows), "Ctrl+Win+→");
+    assert_eq!(parse_for("super+pagedown", Os::Linux).unwrap().symbols_for(Os::Linux), "Super+Page Down");
+    assert_eq!(parse_for("cmd+shift+z", Os::Mac).unwrap().symbols_for(Os::Mac), "⇧⌘Z");
+    // Every built-in shortcut can be pressed on its system, and the swipes have four of them.
+    for os in [Os::Mac, Os::Windows, Os::Linux] {
+        for (name, k) in system_for(os).iter().chain(editing_for(os)) { assert!(parse_for(k, os).is_ok(), "{name}: {k} on {os:?}") }
+        assert_eq!(desktop_moves(os).len(), 4);
+        for name in ["Undo", "Select all", "Delete word"] { assert!(named_for(name, os).is_some(), "{name} on {os:?}") }
+    }
+    assert_eq!(named_for("Redo", Os::Windows), Some("ctrl+y"));
+    assert_eq!(desktop_moves(Os::Windows)[1], "ctrl+super+right");
+    // Lone modifiers by any of their names.
+    assert_eq!(gesture_core::keys::lone_modifier_name("Right Alt"), Some("right option"));
+    assert_eq!(gesture_core::keys::lone_modifier_name("left win"), Some("left command"));
+    assert_eq!(gesture_core::keys::lone_modifier_name("right ctrl"), Some("right control"));
 }

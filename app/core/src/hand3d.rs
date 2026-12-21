@@ -89,6 +89,8 @@ pub fn thumbs_up() -> Spec {
 pub fn thumbs_down() -> Spec {
     Spec::new([CURLED; 4], 0.2, Thumb::Point([-1.0, 0.25, 0.15], 0.0, 0.0)).turned([(2, 90.0), (1, 65.0), (0, 12.0)])
 }
+/// A fist, palm to you, the thumb pointing straight out to your left.
+pub fn thumb_left() -> Spec { Spec::new([CURLED; 4], 0.2, Thumb::Point([-1.0, -0.05, 0.2], 0.0, 0.0)) }
 /// Palm to the floor, fingers pointing ahead and to the left, seen from a little above.
 pub fn level() -> Spec { Spec::new([[6.0, 4.0, 2.0]; 4], 0.7, Thumb::Point([-0.5, 0.8, 0.1], 5.0, 5.0)).turned([(0, -78.0), (1, 38.0), (0, 24.0)]) }
 

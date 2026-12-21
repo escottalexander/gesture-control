@@ -1,14 +1,15 @@
 //! A walk through the basic gestures: each step shows how, then waits until it sees you do it.
 use crate::config::{ClickFinger, Config, Gesture, ScrollWith};
 use crate::demo::{self, Basic, Demo};
+use crate::practice::Task;
 use crate::recognizer::Event;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Step { TurnOn, Cursor, Click, RightClick, Scroll, Gesture(Gesture), TurnOff }
 
 /// The everyday gestures, in the order they're taught.
-const GESTURES: [Gesture; 8] = [Gesture::SwipeLeft, Gesture::SwipeRight, Gesture::SwipeUp, Gesture::SwipeDown,
-                                Gesture::Chin, Gesture::ThumbsUp, Gesture::ThumbsDown, Gesture::BothPalms];
+const GESTURES: [Gesture; 10] = [Gesture::SwipeLeft, Gesture::SwipeRight, Gesture::SwipeUp, Gesture::SwipeDown,
+                                Gesture::Chin, Gesture::ThumbsUp, Gesture::ThumbsDown, Gesture::ThumbLeft, Gesture::RockOn, Gesture::BothPalms];
 
 /// The steps for your setup: anything switched off is left out.
 pub fn steps(config: &Config) -> Vec<Step> {
@@ -34,6 +35,37 @@ impl Step {
             Step::TurnOff => "Turn gestures off".into(),
         }
     }
+    /// What to practise on. Pointer steps are finished there, by reaching or clicking things.
+    pub fn task(self) -> Task {
+        match self {
+            Step::TurnOn | Step::TurnOff => Task::Light,
+            Step::Cursor => Task::Reach,
+            Step::Click => Task::Press,
+            Step::RightClick => Task::Menu,
+            Step::Scroll => Task::Scroll,
+            Step::Gesture(_) => Task::Act,
+        }
+    }
+    /// Finished in the practice area rather than by one gesture being seen.
+    pub fn practised(self) -> bool { matches!(self.task(), Task::Reach | Task::Press | Task::Menu | Task::Scroll) }
+    /// What just happened, shown once the step is done.
+    pub fn complete(self, config: &Config) -> String {
+        match self {
+            Step::TurnOn => "Gestures are on. Raise your hand like that whenever you want them.".into(),
+            Step::Cursor => "You moved the cursor with your hand.".into(),
+            Step::Click => "You clicked by pinching.".into(),
+            Step::RightClick => "You right clicked and opened the file's menu.".into(),
+            Step::Scroll => "You scrolled to the bottom of the page.".into(),
+            Step::Gesture(g) => {
+                let name = crate::controller::capital(&config.gesture_name(g));
+                match config.action("", g) {
+                    Some(a) if *a != crate::config::Action::Nothing => format!("{name} did: {}.", crate::controller::describe(a)),
+                    _ => format!("{name} was seen. It doesn't do anything yet: pick an action below."),
+                }
+            }
+            Step::TurnOff => "Gestures are off. They stay off until you turn them on again.".into(),
+        }
+    }
     /// Gestures are on for every step but the first.
     pub fn starts_awake(self) -> bool { self != Step::TurnOn }
     /// Seeing this means the step is done.
@@ -43,7 +75,7 @@ impl Step {
             Step::Cursor => *e == Event::Grab,
             Step::Click => matches!(e, Event::Click(_)),
             Step::RightClick => *e == Event::RightClick,
-            Step::Scroll => matches!(e, Event::Scroll(_) | Event::ScrollBy(_)),
+            Step::Scroll => matches!(e, Event::Scroll(_)),
             Step::Gesture(g) => *e == Event::Do(g),
             Step::TurnOff => *e == Event::Sleep,
         }

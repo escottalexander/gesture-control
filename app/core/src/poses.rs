@@ -1,7 +1,9 @@
 //! Turns 21 MediaPipe hand landmarks into a named pose.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Pose { None, Palm, Fist, Thumb, ThumbDown, Pinch, /** All fingertips together on the thumb: scrolls. */ Bunch, One, Two, /** One finger touching the chin. */ Chin }
+pub enum Pose { None, Palm, Fist, Thumb, ThumbDown, /** A fist with the thumb pointing to your left. */ ThumbLeft, Pinch,
+    /** All fingertips together on the thumb. Not a gesture: kept apart so it isn't read as a pinch. */ Bunch,
+    One, Two, /** Index and little finger up. */ RockOn, /** One finger touching the chin. */ Chin }
 
 impl Pose {
     pub fn label(self) -> &'static str {
@@ -11,6 +13,8 @@ impl Pose {
             Pose::Fist => "fist",
             Pose::Thumb => "thumbs up",
             Pose::ThumbDown => "thumbs down",
+            Pose::ThumbLeft => "thumb left",
+            Pose::RockOn => "rock on",
             Pose::Chin => "finger on chin",
             Pose::Pinch => "pinch",
             Pose::Bunch => "fingertips together",
@@ -69,6 +73,13 @@ impl Hand {
         let lean = (k.0 - w.0).abs().atan2(w.1 - k.1).to_degrees(); // 0 when pointing straight up
         width / length >= 0.42 && lean <= 35.0
     }
+    /// Held up on purpose: flat to the camera, with both the palm and the fingers close to vertical.
+    /// A hand on its way to your face leans or turns more than this.
+    pub fn raised_straight(&self) -> bool {
+        let lean = |a: Point, b: Point| (b.0 - a.0).abs().atan2(a.1 - b.1).to_degrees();
+        let (w, k, tip) = (self.pts[WRIST], self.pts[MIDDLE_MCP], self.pts[12]);
+        self.upright_and_flat() && lean(w, k) <= 25.0 && lean(k, tip) <= 25.0
+    }
     /// Palm towards the floor: fingers pointing sideways, or towards the camera so the palm
     /// looks short and wide. Upright hands stay well inside both limits, even mid-swipe.
     pub fn level(&self) -> bool {
@@ -77,6 +88,11 @@ impl Hand {
         let width = dist(self.pts[INDEX_MCP], self.pts[PINKY_MCP]);
         let lean = (k.0 - w.0).abs().atan2(w.1 - k.1).to_degrees();
         width / length > 1.1 || lean > 60.0
+    }
+    /// Every finger curled, if not quite as tightly as a fist.
+    pub fn nearly_fist(&self) -> bool {
+        let reach = |i: usize| dist(self.pts[i], self.pts[WRIST]);
+        FINGERS.iter().all(|&(pip, tip)| reach(tip) < 1.06 * reach(pip))
     }
     /// The index finger pointing, the middle and ring fingers curled: how far it leans, in palm
     /// lengths from knuckle to tip, down positive. About 0 is straight at the screen. The little
@@ -120,6 +136,10 @@ fn classify(p: &[Point; 21], scale: f32, before: Pose) -> Pose {
         let knuckles = [5, 9, 13, 17].iter().map(|&i| p[i].1).fold(f32::MAX, f32::min);
         let lowest = [5, 9, 13, 17].iter().map(|&i| p[i].1).fold(f32::MIN, f32::max);
         if (p[THUMB_TIP].1 - lowest.max(wrist.1)) / scale > 0.3 && p[THUMB_TIP].1 > p[THUMB_IP].1 { return Pose::ThumbDown }
+        // Pointing left, level: well past the knuckles that way, and more across than up or down.
+        let left = [5, 9, 13, 17].iter().map(|&i| p[i].0).fold(f32::MAX, f32::min);
+        let (dx, dy) = (p[THUMB_TIP].0 - p[THUMB_IP].0, p[THUMB_TIP].1 - p[THUMB_IP].1);
+        if (left - p[THUMB_TIP].0) / scale > 0.35 && dx < 0.0 && dy.abs() < 0.7 * dx.abs() { return Pose::ThumbLeft }
         let raised = (knuckles - p[THUMB_TIP].1) / scale > 0.35;
         return if raised && p[THUMB_TIP].1 < p[THUMB_IP].1 { Pose::Thumb } else { Pose::Fist };
     }
@@ -131,6 +151,7 @@ fn classify(p: &[Point; 21], scale: f32, before: Pose) -> Pose {
         [true, true, true, true] => Pose::Palm,
         [true, false, false, false] => Pose::One,
         [true, true, false, false] => Pose::Two,
+        [true, false, false, true] => Pose::RockOn,
         _ => Pose::None,
     }
 }

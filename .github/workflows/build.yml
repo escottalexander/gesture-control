@@ -1,0 +1,50 @@
+# Builds and tests Gesture Control on macOS, Windows and Linux. A version tag (v0.6.0) also
+# attaches the Windows and Linux builds to that release.
+name: Build
+on:
+  push: { branches: [main], tags: ["v*"] }
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, name: macOS }
+          - { os: windows-latest, name: Windows }
+          - { os: ubuntu-24.04, name: Linux }
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    defaults: { run: { shell: bash, working-directory: app } }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev pkg-config libv4l-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libvulkan-dev libx11-dev libx11-xcb-dev libxcb1-dev libxi-dev libxtst-dev libfontconfig-dev \
+            libfreetype-dev libasound2-dev libssl-dev libzstd-dev
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: app }
+      - name: Test
+        run: cargo test -p gesture-core -p gesture-platform
+      - name: Package
+        run: |
+          if [[ $RUNNER_OS == macOS ]]; then ./bundle.sh; else ./package.sh; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Gesture-Control-${{ matrix.name }}
+          path: |
+            app/dist/*.zip
+            app/dist/*.tar.gz
+            app/dist/*.app
+          if-no-files-found: error
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/v') && runner.os != 'macOS'
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          shopt -s nullglob
+          gh release upload "$GITHUB_REF_NAME" dist/*.zip dist/*.tar.gz --clobber || echo "No release named $GITHUB_REF_NAME yet"

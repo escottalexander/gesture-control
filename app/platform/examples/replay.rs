@@ -1,5 +1,5 @@
 //! cargo run -p gesture-mac --example replay -- list.txt resources-folder
-use gesture_mac::camera::{Source, Tracker};
+use gesture_platform::camera::{Source, Tracker};
 use std::{sync::mpsc, time::Instant};
 
 fn main() {
@@ -19,6 +19,6 @@ fn main() {
             Err(e) => { println!("{e}: {n} frames in {:.1}s", start.elapsed().as_secs_f32()); break }
         }
     }
-    println!("cameras: {:?}", gesture_mac::camera::names());
-    println!("front: {:?}, can press keys: {}", gesture_mac::actions::front_app(), gesture_mac::actions::can_press_keys());
+    println!("cameras: {:?}", gesture_platform::camera::names());
+    println!("front: {:?}, can press keys: {}", gesture_platform::actions::front_app(), gesture_platform::actions::can_press_keys());
 }

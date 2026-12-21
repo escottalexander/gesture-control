@@ -3,12 +3,12 @@ use crate::engine::{CameraState, Changed, Engine, Mode, config_path};
 use crate::hud::{demonstration, drawing, replay, seeing, state_color};
 use crate::style::{INK, group, page_head};
 use gesture_core::demo;
-use gesture_core::config::{Action, ClickFinger, Combo, Controls, Modifier, Tweak, AppProfile, Config, GHOSTEX, Gesture, Gestures, Motion, ScrollWith, Timing, DictateWith, preset};
+use gesture_core::config::{Action, ClickFinger, Combo, Controls, Modifier, Tweak, Config, Gesture, Gestures, Motion, ScrollWith, Timing, DictateWith, Starter, STARTERS, new_app};
 use gesture_core::controller::{State, capital, describe};
 use gesture_core::custom::{Kind, Parts};
 use gesture_core::keys;
 use gesture_core::recognizer::Event;
-use gesture_mac::{actions, camera};
+use gesture_platform::{actions, apps, camera};
 use gpui::{prelude::*, *};
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -34,7 +34,7 @@ impl Text {
     fn hint(self) -> &'static str {
         match self {
             Text::Link => "https://example.com",
-            Text::Command => "A Terminal command",
+            Text::Command => "A terminal command",
             Text::Typing => "Text to type",
             Text::Steps => "keys cmd+k; type general; keys return",
         }
@@ -55,16 +55,17 @@ impl Text {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Slot { Gesture(Gesture), Combo(usize), /** The gesture just recorded. */ Draft }
 
-enum Editing { None, Shortcut(Slot), Text { slot: Slot, kind: Text, input: Entity<InputState>, error: Option<String>, _sub: Subscription } }
+/// `KeysFor`: recording the dictation app's shortcut by pressing it.
+enum Editing { None, Shortcut(Slot), KeysFor(Field), Text { slot: Slot, kind: Text, input: Entity<InputState>, error: Option<String>, _sub: Subscription } }
 
 /// The dictation fields in Settings: which one, its hint, and where it's kept.
 #[derive(Clone, Copy, PartialEq)]
-enum Field { Hex, Keys, CancelKeys, Start, Stop, Cancel }
+enum Field { Name, Keys, CancelKeys, Start, Stop, Cancel }
 impl Field {
-    const ALL: [Field; 6] = [Field::Hex, Field::Keys, Field::CancelKeys, Field::Start, Field::Stop, Field::Cancel];
+    const ALL: [Field; 6] = [Field::Name, Field::Keys, Field::CancelKeys, Field::Start, Field::Stop, Field::Cancel];
     fn hint(self) -> &'static str {
         match self {
-            Field::Hex => "/Applications/Hex.app/Contents/MacOS/hex",
+            Field::Name => "Its name, for messages (optional)",
             Field::Keys => "Such as alt+space, f5 or right option",
             Field::CancelKeys => "Such as escape; empty presses nothing",
             Field::Start => "Command that starts dictating",
@@ -74,13 +75,13 @@ impl Field {
     }
     fn get(self, c: &mut Config) -> &mut String {
         match self {
-            Field::Hex => &mut c.hex_path, Field::Keys => &mut c.dictation.keys, Field::CancelKeys => &mut c.dictation.cancel_keys,
+            Field::Name => &mut c.dictation.name, Field::Keys => &mut c.dictation.keys, Field::CancelKeys => &mut c.dictation.cancel_keys,
             Field::Start => &mut c.dictation.start, Field::Stop => &mut c.dictation.stop, Field::Cancel => &mut c.dictation.cancel,
         }
     }
     fn read(self, c: &Config) -> &str {
         match self {
-            Field::Hex => &c.hex_path, Field::Keys => &c.dictation.keys, Field::CancelKeys => &c.dictation.cancel_keys,
+            Field::Name => &c.dictation.name, Field::Keys => &c.dictation.keys, Field::CancelKeys => &c.dictation.cancel_keys,
             Field::Start => &c.dictation.start, Field::Stop => &c.dictation.stop, Field::Cancel => &c.dictation.cancel,
         }
     }
@@ -93,6 +94,7 @@ pub struct Editor {
     engine: Entity<Engine>,
     lesson: tutorial::Lesson,
     live: Entity<Live>,
+    stage: Entity<tutorial::Stage>,
     tab: Tab,
     scope: Scope,
     editing: Editing,
@@ -115,8 +117,8 @@ struct Window1(AnyWindowHandle);
 impl Global for Window1 {}
 
 type Change = (&'static str, &'static str, &'static str, f32, f32, f32, fn(&Config) -> f32, fn(&mut Config, f32));
-const TUNERS: [Change; 12] = [
-    ("Hold palm to wake", "Longer means fewer accidental wake-ups.", "s", 0.2, 1.5, 0.05,
+const TUNERS: [Change; 11] = [
+    ("Hold palm to turn on", "How long your raised hand has to stay straight up and still. Longer means fewer accidental starts.", "s", 0.2, 3.0, 0.05,
      |c| c.timing.wake_hold as f32, |c, v| c.timing.wake_hold = v as f64),
     ("Keep recording", "How long your finger can leave your chin before dictation stops.", "s", 0.2, 1.5, 0.05,
      |c| c.timing.chin_release as f32, |c, v| c.timing.chin_release = v as f64),
@@ -136,14 +138,12 @@ const TUNERS: [Change; 12] = [
     ("Ignore the return swipe", "Raise this if moving your hand back counts as a swipe.", "s", 0.2, 2.5, 0.1,
      |c| c.motion.swipe_cooldown as f32, |c, v| c.motion.swipe_cooldown = v as f64),
     ("Scroll speed", "", "", 300.0, 4000.0, 100.0, |c| c.motion.scroll_speed, |c, v| c.motion.scroll_speed = v),
-    ("Scroll dead zone", "Raise this if walking makes the page drift.", " palms", 0.05, 0.8, 0.05,
-     |c| c.motion.scroll_deadzone, |c, v| c.motion.scroll_deadzone = v),
 ];
 
 fn keystroke_text(k: &Keystroke) -> String {
     let m = &k.modifiers;
     let mut s = String::new();
-    for (on, name) in [(m.control, "ctrl+"), (m.alt, "alt+"), (m.shift, "shift+"), (m.platform, "cmd+")] { if on { s += name } }
+    for (on, name) in [(m.control, "ctrl+"), (m.alt, "alt+"), (m.shift, "shift+"), (m.platform, if cfg!(target_os = "macos") { "cmd+" } else { "super+" })] { if on { s += name } }
     s + &k.key
 }
 
@@ -185,10 +185,11 @@ impl Editor {
         subs.push(cx.observe_window_appearance(window, |_, window, cx| crate::style::apply(window, cx)));
         // Runs before any shortcut in this app, so even ⌘Q can be recorded.
         let me = cx.weak_entity();
-        subs.push(cx.intercept_keystrokes(move |event, _, cx| {
-            let _ = me.update(cx, |me, cx| if let Editing::Shortcut(slot) = me.editing {
-                cx.stop_propagation();
-                me.record_shortcut(slot, &event.keystroke, cx);
+        subs.push(cx.intercept_keystrokes(move |event, window, cx| {
+            let _ = me.update(cx, |me, cx| match me.editing {
+                Editing::Shortcut(slot) => { cx.stop_propagation(); me.record_shortcut(slot, &event.keystroke, cx) }
+                Editing::KeysFor(f) => { cx.stop_propagation(); me.record_field_keys(f, &event.keystroke, window, cx) }
+                _ => {}
             });
         }));
         let mut fields = vec![];
@@ -213,6 +214,7 @@ impl Editor {
             if now != allowed { allowed = now; cx.notify() }
         }).is_ok() { cx.background_executor().timer(Duration::from_secs(1)).await }).detach();
         let live = cx.new(|cx| { cx.observe(&engine, |_, _, cx| cx.notify()).detach(); Live { engine: engine.clone() } });
+        let stage = cx.new(|cx| tutorial::Stage::new(engine.clone(), cx));
         let scope = match actions::front_app() {
             Some(a) if config.app(&a.bundle_id).is_some() => Scope::App(a.bundle_id),
             _ => Scope::Everywhere,
@@ -227,9 +229,11 @@ impl Editor {
             Err(_) => (Tab::Gestures, scope),
         };
         if tab == Tab::Tutorial {
-            cx.spawn(async move |this, cx| { let _ = this.update(cx, |me: &mut Editor, cx| me.open_tab(Tab::Tutorial, cx)); }).detach();
+            // GESTURE_CONTROL_STEP starts partway through, for checking a step during development.
+            let step = std::env::var("GESTURE_CONTROL_STEP").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+            cx.spawn(async move |this, cx| { let _ = this.update(cx, |me: &mut Editor, cx| { me.open_tab(Tab::Tutorial, cx); if step > 0 { me.start_lesson(step, cx) } }); }).detach();
         }
-        Editor { engine, lesson: tutorial::Lesson::default(), live, tab, scope, editing: Editing::None, tuners, fields, field_error: None, name, parts: Parts::OneHand, kind: Kind::Hold, modified: false, details: None, _subs: subs }
+        Editor { engine, lesson: tutorial::Lesson::default(), live, stage, tab, scope, editing: Editing::None, tuners, fields, field_error: None, name, parts: Parts::OneHand, kind: Kind::Hold, modified: false, details: None, _subs: subs }
     }
 
     // ---- changes ----
@@ -237,6 +241,19 @@ impl Editor {
         let plain = !k.modifiers.control && !k.modifiers.alt && !k.modifiers.shift && !k.modifiers.platform;
         if plain && k.key == "escape" { self.editing = Editing::None; cx.notify(); return }
         if let Ok(c) = keys::parse(&keystroke_text(k)) { self.set(slot, Some(Action::Keys(c.text())), cx) }
+    }
+
+    /// The dictation shortcut, pressed rather than typed. Escape cancels, except as the throw-away key.
+    fn record_field_keys(&mut self, f: Field, k: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        let plain = !k.modifiers.control && !k.modifiers.alt && !k.modifiers.shift && !k.modifiers.platform;
+        if plain && k.key == "escape" && f != Field::CancelKeys { self.editing = Editing::None; cx.notify(); return }
+        let Ok(c) = keys::parse(&keystroke_text(k)) else { return };
+        let text = c.text();
+        self.editing = Editing::None;
+        self.field_error = None;
+        if let Some((_, input)) = self.fields.iter().find(|(x, _)| *x == f) { input.update(cx, |s, cx| s.set_value(text.clone(), window, cx)) }
+        self.engine.update(cx, |e, cx| e.edit(cx, |c| *f.get(c) = text));
+        cx.notify();
     }
 
     /// `None` removes the app's own setting, so the one for all apps applies.
@@ -355,11 +372,15 @@ impl Editor {
         self.engine.update(cx, |e, cx| e.set_mode(if on { Mode::TryOut(id) } else { Mode::Normal }, cx));
     }
     fn add_app(&mut self, name: String, bundle_id: String, cx: &mut Context<Self>) {
-        let profile = preset(&bundle_id).unwrap_or(AppProfile { name, bundle_id: bundle_id.clone(), gestures: Gestures::new(),
-                                                               modified: Gestures::new(), combos: vec![] });
+        let profile = new_app(&bundle_id, &name, None);
         let id = profile.bundle_id.clone();
         self.engine.update(cx, |e, cx| e.edit(cx, |c| if c.app(&bundle_id).is_none() { c.apps.push(profile) }));
         self.pick_scope(Scope::App(id), cx);
+    }
+    /// Puts a starter's gestures on an app, keeping any it sets that the starter doesn't.
+    fn apply_starter(&mut self, id: String, s: &'static Starter, cx: &mut Context<Self>) {
+        self.engine.update(cx, |e, cx| e.edit(cx, |c| if let Some(a) = c.apps.iter_mut().find(|a| a.bundle_id == id) { a.gestures.extend(s.gestures()) }));
+        cx.notify();
     }
     fn remove_app(&mut self, id: &str, cx: &mut Context<Self>) {
         self.engine.update(cx, |e, cx| e.edit(cx, |c| c.apps.retain(|a| a.bundle_id != id)));
@@ -395,17 +416,20 @@ impl Editor {
                     let on = (self.tab == Tab::Gestures || self.tab == Tab::Create) && self.scope == scope;
                     side_item(("app", i), name, on, cx).on_click(cx.listener(move |me, _, _, cx| { me.open_tab(Tab::Gestures, cx); me.pick_scope(scope.clone(), cx) }))
                 })))
-            .child(Button::new("add-app").small().ghost().label("Add an app").dropdown_caret(true).w_full().text_color(muted).dropdown_menu(move |menu, _, cx| {
+            .child(Button::new("add-app").small().ghost().label("Add an app").dropdown_caret(true).w_full().text_color(muted).dropdown_menu(move |menu, window, cx| {
                 let have: Vec<String> = me.upgrade().map(|m| m.read(cx).engine.read(cx).ctl.config.apps.iter()
                     .map(|a| a.bundle_id.to_lowercase()).collect()).unwrap_or_default();
-                let mut menu = menu.label("Running apps").max_h(px(420.0)).scrollable(true);
-                for a in actions::running_apps().into_iter().filter(|a| !have.contains(&a.bundle_id.to_lowercase())) {
+                let pick = { let me = me.clone(); move |name: String, id: String| {
                     let me = me.clone();
-                    menu = menu.item(PopupMenuItem::new(a.name.clone()).on_click(move |_, _, cx| {
-                        let _ = me.update(cx, |me, cx| me.add_app(a.name.clone(), a.bundle_id.clone(), cx));
-                    }));
-                }
-                menu
+                    PopupMenuItem::new(name.clone()).on_click(move |_, _, cx| { let _ = me.update(cx, |me, cx| me.add_app(name.clone(), id.clone(), cx)); })
+                }};
+                let new = |id: &str| !have.contains(&id.to_lowercase());
+                let mut menu = menu.label("Open now").max_h(px(460.0)).scrollable(true);
+                for a in actions::running_apps().into_iter().filter(|a| new(&a.bundle_id)) { menu = menu.item(pick(a.name, a.bundle_id)) }
+                let installed: Vec<_> = apps::installed_apps().into_iter().filter(|a| new(&a.bundle_id)).collect();
+                let pick = pick.clone();
+                menu.separator().submenu("Every installed app", window, cx, move |m, _, _| installed.iter()
+                    .fold(m.max_h(px(460.0)).scrollable(true), |m, a| m.item(pick(a.name.clone(), a.bundle_id.clone()))))
             }))
             .child(label("Setup"))
             .child(self.tab_button("Tutorial", Tab::Tutorial, cx))
@@ -416,7 +440,7 @@ impl Editor {
             .child(div().id("file").px_2().py_1().text_sm().text_color(muted).cursor_pointer().hover(|d| d.text_color(cx.theme().foreground)).child("Show settings file").on_click(|_, _, _| {
                 let path = config_path();
                 let target = if path.exists() { path } else { path.parent().map(Into::into).unwrap_or_default() };
-                let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(target).spawn();
+                actions::reveal(&target);
             }))
     }
     fn tab_button(&self, name: &'static str, tab: Tab, cx: &mut Context<Self>) -> impl IntoElement {
@@ -437,18 +461,39 @@ impl Editor {
         let kinds: [(&'static str, fn(Gesture) -> bool); 4] = [
             ("Dictation", |g| g == Gesture::Chin),
             ("Swipes", |g| g.is_swipe()),
-            ("Hand shapes", |g| matches!(g, Gesture::One | Gesture::Two | Gesture::ThumbsUp | Gesture::ThumbsDown | Gesture::BothPalms)),
+            ("Hand shapes", |g| matches!(g, Gesture::One | Gesture::Two | Gesture::ThumbsUp | Gesture::ThumbsDown | Gesture::ThumbLeft | Gesture::RockOn | Gesture::BothPalms)),
             ("Yours", |g| matches!(g, Gesture::Custom(_))),
         ];
         let groups: Vec<AnyElement> = kinds.into_iter().filter_map(|(title, is)| {
             let rows: Vec<AnyElement> = all.iter().copied().filter(|g| is(*g)).map(|g| self.row(g, cx)).collect();
             (!rows.is_empty()).then(|| group(title, None, rows, border, muted).into_any_element())
         }).collect();
+        let starters = app.clone().filter(|_| !self.modified).map(|a| {
+            let me = cx.entity().downgrade();
+            let empty = a.gestures.is_empty();
+            let menu = Button::new("starter").small().map(|b| if empty { b.primary() } else { b.outline() }).label("Start from a set").dropdown_caret(true)
+                .dropdown_menu(move |mut menu, _, _| {
+                    for s in STARTERS {
+                        let (me, id) = (me.clone(), a.bundle_id.clone());
+                        menu = menu.item(PopupMenuItem::new(format!("{}: {}", s.name, s.about)).on_click(move |_, _, cx| { let _ = me.update(cx, |me, cx| me.apply_starter(id.clone(), s, cx)); }));
+                    }
+                    menu
+                });
+            div().flex().items_center().gap_3().p_3().rounded_lg().border_1().border_color(border)
+                .child(div().flex_1().min_w_0().text_sm().text_color(muted).child(if empty {
+                    "Nothing set for this app yet. Start from a set for its kind of app, or pick an action for any gesture below. \
+                     Every action menu lists this app's own menu commands while it's open."
+                } else { "Add a set's gestures to this app, or pick any of this app's menu commands from a gesture's action menu." }))
+                .child(div().flex_none().child(menu))
+        });
+        let offer = (everywhere && !self.modified).then(|| self.dictation_offer(cx)).flatten();
         div().flex().flex_col().gap_6()
             .child(div().flex().items_start().gap_3()
                 .child(page_head(title, help, muted).flex_1().min_w_0())
                 .children(app.map(|a| Button::new("remove").small().ghost().label("Remove app")
                     .on_click(cx.listener(move |me, _, _, cx| me.remove_app(&a.bundle_id, cx))))))
+            .children(offer)
+            .children(starters)
             .children(self.modifier_switch(cx))
             .children(groups)
             .when(everywhere && !self.modified, |d| d.child(div().flex().child(Button::new("add-gesture").primary().label("Add new gesture")
@@ -457,6 +502,62 @@ impl Editor {
             .child(div().text_sm().text_color(muted).child(
                 "Click a gesture's name for its own settings. Turning on and off, the cursor and the modifier hand are under Controls."))
             .into_any_element()
+    }
+
+    /// Asks once, and only until it's done or turned down, whether to set up a dictation app.
+    /// The first page anyone sees: what the app needs and why, before the system asks.
+    fn welcome(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let (muted, border) = (t.muted_foreground, t.border);
+        let keys = if cfg!(target_os = "macos") {
+            "To move the cursor, scroll and press shortcuts in other apps, macOS needs Gesture Control turned on under \
+             Privacy & Security › Accessibility. The Allow button on the right opens that list."
+        } else if cfg!(target_os = "windows") {
+            "Windows lets Gesture Control press keys and move the cursor without asking, except in apps running as administrator."
+        } else {
+            "Pressing keys and moving the cursor need an X11 session. On Wayland, choose an X11 (Xorg) session when you log in."
+        };
+        let camera = if cfg!(target_os = "macos") {
+            "Gesture Control watches your hands and face through the camera. Pictures are looked at on this computer and never saved \
+             or sent anywhere. macOS asks next: choose Allow."
+        } else {
+            "Gesture Control watches your hands and face through the camera. Pictures are looked at on this computer and never saved \
+             or sent anywhere. If the camera won't turn on, check that camera access is on in the system's privacy settings."
+        };
+        let step = |n: &'static str, title: &'static str, text: &'static str| div().flex().gap_3().p_4().rounded_lg().border_1().border_color(border)
+            .child(div().flex_none().size(px(26.0)).rounded_full().bg(t.primary).text_color(t.primary_foreground).flex().items_center().justify_center().child(n))
+            .child(div().flex_1().min_w_0().flex().flex_col().gap_1().child(div().font_weight(FontWeight::SEMIBOLD).child(title)).child(div().text_sm().text_color(muted).child(text)));
+        div().flex().flex_col().gap_5()
+            .child(crate::style::page_head("Welcome to Gesture Control", "Control your computer with your hands while you walk, cook or stand back from the screen.", muted))
+            .child(step("1", "The camera", camera))
+            .child(step("2", "Pressing keys", keys))
+            .child(step("3", "The tutorial", "A few minutes of practice, on a screen only your hands can move. You can change what any gesture does as you go."))
+            .child(div().flex().gap_2().child(Button::new("begin").primary().label("Turn on the camera and start the tutorial")
+                .on_click(cx.listener(|me, _, _, cx| { me.engine.update(cx, |e, cx| e.begin(cx)); me.open_tab(Tab::Tutorial, cx) }))))
+            .into_any_element()
+    }
+
+    fn dictation_offer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let c = &self.engine.read(cx).ctl.config;
+        if c.dictation.is_set_up() || c.skip_dictation_setup { return None }
+        let t = cx.theme();
+        Some(div().flex().flex_col().gap_3().p_4().rounded_lg().border_1().border_color(t.primary).bg(t.primary.opacity(0.06))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("Dictate without touching the keyboard?"))
+            .child(div().text_sm().text_color(t.muted_foreground).child(
+                "Put a finger on your chin and Gesture Control starts your dictation app; take it away and it stops and pastes. \
+                 It works with any dictation app that has a keyboard shortcut or a command line. Optional, and you can set it up later in Settings."))
+            .child(div().flex().gap_2()
+                // Windows has dictation built in: Win+H starts voice typing and stops it.
+                .when(cfg!(target_os = "windows"), |d| d.child(Button::new("dictation-windows").primary().small().label("Use Windows voice typing")
+                    .on_click(cx.listener(|me, _, _, cx| me.engine.update(cx, |e, cx| e.edit(cx, |c| {
+                        c.dictation.with = gesture_core::config::DictateWith::Keys;
+                        (c.dictation.keys, c.dictation.hold, c.dictation.name) = ("super+h".into(), false, "Windows voice typing".into());
+                    }))))))
+                .child(Button::new("dictation-yes").primary().small().label("Set up dictation").on_click(cx.listener(|me, _, _, cx| me.open_tab(Tab::Settings, cx))))
+                .child(Button::new("dictation-no").ghost().small().label("Not now").on_click(cx.listener(|me, _, _, cx| {
+                    me.engine.update(cx, |e, cx| e.edit(cx, |c| c.skip_dictation_setup = true))
+                }))))
+            .into_any_element())
     }
 
     fn modifier_switch(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -542,12 +643,12 @@ impl Editor {
                     (Scope::App(_), _) => Some("Use the All apps setting"),
                     (Scope::Everywhere, _) => Some("Not set"),
                 };
-                let ghostex = slot != Slot::Draft && matches!(&self.scope, Scope::App(id) if id.eq_ignore_ascii_case(GHOSTEX));
+                let app = match (&self.scope, slot) { (Scope::App(id), Slot::Gesture(_) | Slot::Combo(_)) => Some(id.clone()), _ => None };
                 let id = ElementId::Name(match slot { Slot::Gesture(g) => format!("action-{}", g.name()), Slot::Combo(i) => format!("combo-action-{i}"), Slot::Draft => "draft-action".into() }.into());
                 Button::new(id).outline().label(text).dropdown_caret(true).min_w(px(240.0)).justify_between()
                     .when(own.is_none(), |b| b.text_color(muted))
                     .disabled(engine.config_error.is_some())
-                    .dropdown_menu(move |menu, window, cx| action_menu(menu, me.clone(), slot, inherit, ghostex, can_hold, window, cx))
+                    .dropdown_menu(move |menu, window, cx| action_menu(menu, me.clone(), slot, inherit, app.clone(), can_hold, window, cx))
                     .into_any_element()
             }
         }
@@ -651,7 +752,7 @@ impl Editor {
         let choices = |cursor: bool| -> Vec<Option<Gesture>> {
             let mut v: Vec<Option<Gesture>> = vec![None];
             let builtin: &[Gesture] = if cursor { &[Gesture::One, Gesture::Two, Gesture::ThumbsUp, Gesture::ThumbsDown] }
-                else { &[Gesture::One, Gesture::Two, Gesture::ThumbsUp, Gesture::ThumbsDown, Gesture::BothPalms] };
+                else { &[Gesture::One, Gesture::Two, Gesture::ThumbsUp, Gesture::ThumbsDown, Gesture::ThumbLeft, Gesture::RockOn, Gesture::BothPalms] };
             v.extend(builtin.iter().map(|g| Some(*g)));
             v.extend(config.custom.iter().filter(|x| x.replaces.is_none() && (!cursor || (x.kind == Kind::Hold && x.parts == Parts::OneHand)))
                 .map(|x| Some(Gesture::Custom(x.id))));
@@ -734,6 +835,8 @@ impl Editor {
                     .child(toggle("panel", config.show_panel, |c, on| c.show_panel = on, cx)).into_any_element(),
                 row("Coach me", "Tips in the panel when a gesture nearly works, such as a swipe that stopped short.")
                     .child(toggle("coach", config.coach, |c, on| c.coach = on, cx)).into_any_element(),
+                row("Draw my face", "Shows the lines of your face next to your hands. Off, face gestures such as a finger on your chin still work.")
+                    .child(toggle("face", config.show_face, |c, on| c.show_face = on, cx)).into_any_element(),
             ], border, muted))
             .child({
                 let d = config.dictation.clone();
@@ -744,23 +847,52 @@ impl Editor {
                     .child(div().flex().flex_wrap().gap_1().children(DictateWith::ALL.into_iter().enumerate().map(|(i, w)| Button::new(("dictate", i)).small().label(w.name())
                         .map(|b| if w == d.with { b.primary() } else { b.outline() }).disabled(locked)
                         .on_click(cx.listener(move |me, _, _, cx| me.engine.update(cx, |e, cx| e.edit(cx, |c| c.dictation.with = w))))))).into_any_element()];
+                let recordable = |label: &'static str, f: Field, cx: &mut Context<Self>| {
+                    let listening = matches!(self.editing, Editing::KeysFor(x) if x == f);
+                    div().flex().items_center().gap_3().px_4().py_2()
+                        .child(div().w(px(110.0)).flex_none().text_sm().text_color(muted).child(label))
+                        .child(div().flex_1().child(if listening { div().text_sm().child("Press the shortcut now...").into_any_element() } else { field(f).into_any_element() }))
+                        .child(Button::new(("record-keys", f as usize)).small().outline().label(if listening { "Cancel" } else { "Press keys" }).disabled(locked)
+                            .on_click(cx.listener(move |me, _, window, cx| {
+                                me.editing = if listening { Editing::None } else { Editing::KeysFor(f) };
+                                window.blur(cx);
+                                cx.notify();
+                            })))
+                        .into_any_element()
+                };
+                rows.push(labelled("App", Field::Name));
                 match d.with {
-                    DictateWith::Hex => rows.push(labelled("Hex location", Field::Hex)),
                     DictateWith::Keys => {
-                        rows.push(labelled("Shortcut", Field::Keys));
+                        rows.push(recordable("Shortcut", Field::Keys, cx));
                         rows.push(row("Hold it down while dictating", "For apps that listen while the key is held (push to talk). Off presses it once to start and again to stop.")
                             .child(toggle("hold", d.hold, |c, on| c.dictation.hold = on, cx)).into_any_element());
-                        rows.push(labelled("Throw away with", Field::CancelKeys));
+                        rows.push(recordable("Throw away with", Field::CancelKeys, cx));
+                        rows.push(div().px_4().pb_2().text_xs().text_color(muted).child(
+                            "A key held on its own, such as right option or fn, can't be pressed in here: type its name instead.").into_any_element());
                     }
                     DictateWith::Commands => for (label, f) in [("Start", Field::Start), ("Stop and paste", Field::Stop), ("Throw away", Field::Cancel)] { rows.push(labelled(label, f)) },
                 }
                 if let Some(e) = &self.field_error { rows.push(div().px_4().pb_2().text_sm().text_color(cx.theme().warning).child(format!("Not saved: {e}")).into_any_element()) }
-                group("Dictation", Some("What a finger on your chin controls. Thumbs up presses Return after it pastes."), rows, border, muted)
+                group("Dictation", Some("Optional. A finger on your chin starts your dictation app, and taking it away stops it so it pastes. Thumbs up then presses Return."), rows, border, muted)
             })
             .child(group("Listening", None, vec![
                 row("Pause when I look away", "Ignores gestures while your head is turned.")
                     .child(toggle("away", config.pause_when_away, |c, on| c.pause_when_away = on, cx)).into_any_element(),
             ], border, muted))
+            .child({
+                let command = crate::mcp::command();
+                let copy = command.clone();
+                group("Agents", Some("Claude and other agents can change any setting here, record and trim gestures, and watch what's recognized, through an MCP server."), vec![
+                    row("Let agents control Gesture Control", "Off, agents can still connect, but every request is refused.")
+                        .child(toggle("agents", config.agents, |c, on| c.agents = on, cx)).into_any_element(),
+                    div().flex().flex_col().gap_2().px_4().py_3()
+                        .child(div().text_sm().child("To add it to Claude Code, run this in a terminal. Other agents: run the same program with --mcp."))
+                        .child(div().flex().items_center().gap_2()
+                            .child(div().flex_1().min_w_0().text_xs().font_family("Menlo").p_2().rounded_md().border_1().border_color(border).child(command))
+                            .child(Button::new("copy-mcp").small().outline().label("Copy").on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone())))))
+                        .into_any_element(),
+                ], border, muted)
+            })
             .into_any_element()
     }
 
@@ -890,13 +1022,13 @@ impl Editor {
                     Some(left) => Button::new("capture-stop").danger().label(format!("Stop ({left:.0}s left)"))
                         .on_click(cx.listener(|me, _, _, cx| me.engine.update(cx, |e, cx| e.stop_capture(cx)))),
                     None => Button::new("capture").outline().label("Record 30 seconds").disabled(!ready)
-                        .on_click(cx.listener(|me, _, _, cx| me.engine.update(cx, |e, cx| e.start_capture("samples", cx)))),
+                        .on_click(cx.listener(|me, _, _, cx| me.engine.update(cx, |e, cx| e.start_capture("samples", crate::engine::CAPTURE_SECONDS, cx)))),
                 })
                 .children(saved.filter(|_| capturing.is_none()).map(|path| {
                     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                     div().flex().items_center().gap_2().child(div().text_sm().child(format!("Saved {name}")))
-                        .child(Button::new("capture-show").small().ghost().label("Show in Finder").on_click(move |_, _, _| {
-                            let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(&path).spawn();
+                        .child(Button::new("capture-show").small().ghost().label(if cfg!(target_os = "macos") { "Show in Finder" } else { "Show file" }).on_click(move |_, _, _| {
+                            actions::reveal(&path);
                         }))
                 }));
         group("Record samples", Some("For a gesture that keeps getting missed: start this, then do it your natural way several times for 30 seconds. \
@@ -918,12 +1050,15 @@ impl Editor {
         div().id("status").flex().flex_col().flex_none().w(px(264.0)).h_full().p_4().gap_5().border_l_1().border_color(border).bg(cx.theme().sidebar).overflow_y_scroll()
             .child(self.live.clone())
             .when(!actions::can_press_keys(), |d| d.child(div().flex().flex_col().gap_2().p_3().rounded_lg().border_1().border_color(border)
-                .child(div().text_sm().child("The cursor, scrolling and shortcuts need Accessibility access. Allow opens the list: turn on Gesture Control there."))
-                .child(Button::new("allow-keys").small().primary().label("Allow").on_click(|_, _, _| actions::ask_for_keys()))))
-            .child(setting("Camera", "Pictures stay on this Mac and are never saved.", Switch::new("camera").checked(on)
+                .when(cfg!(target_os = "macos"), |d| d
+                    .child(div().text_sm().child("The cursor, scrolling and shortcuts need Accessibility access. Allow opens the list: turn on Gesture Control there."))
+                    .child(Button::new("allow-keys").small().primary().label("Allow").on_click(|_, _, _| actions::ask_for_keys())))
+                .when(cfg!(not(target_os = "macos")), |d| d
+                    .child(div().text_sm().child("The cursor, scrolling and shortcuts need an X11 session. Wayland doesn't let one app press keys in another, so choose an X11 (Xorg) session when you log in.")))))
+            .child(setting("Camera", "Pictures stay on this computer and are never saved.", Switch::new("camera").checked(on)
                 .on_click(cx.listener(|me, on: &bool, _, cx| { let on = *on; me.engine.update(cx, |e, cx| if on { e.start_camera(cx) } else { e.stop_camera(cx) }) }))))
             .when(denied, |d| d.child(Button::new("allow-camera").small().outline().label("Open camera settings")
-                .on_click(|_, _, cx| cx.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"))))
+                .on_click(|_, _, cx| cx.open_url(if cfg!(target_os = "windows") { "ms-settings:privacy-webcam" } else { "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera" }))))
             .child(Button::new("which-camera").small().outline().dropdown_caret(true)
                 .label(if chosen.is_empty() { "Default camera".to_string() } else { chosen })
                 .dropdown_menu(move |menu, _, _| {
@@ -968,7 +1103,8 @@ fn combos_mut<'a>(c: &'a mut Config, scope: &Scope) -> Option<&'a mut Vec<Combo>
 
 /// Everything a gesture or combo can be set to.
 #[allow(clippy::too_many_arguments)]
-fn action_menu(menu: PopupMenu, me: WeakEntity<Editor>, slot: Slot, inherit: Option<&'static str>, ghostex: bool, can_hold: bool,
+/// `app`: the app being set up, whose own menu commands are offered.
+fn action_menu(menu: PopupMenu, me: WeakEntity<Editor>, slot: Slot, inherit: Option<&'static str>, app: Option<String>, can_hold: bool,
                window: &mut Window, cx: &mut Context<PopupMenu>) -> PopupMenu {
     let set = { let me = me.clone(); move |name: &str, action: Option<Action>| {
         let me = me.clone();
@@ -984,22 +1120,38 @@ fn action_menu(menu: PopupMenu, me: WeakEntity<Editor>, slot: Slot, inherit: Opt
         window.blur(cx);
     }));
     let mac = set.clone();
-    menu = menu.submenu("Mac", window, cx, move |m, _, _| gesture_core::keys::MAC.iter()
+    menu = menu.submenu(gesture_core::keys::OS.name(), window, cx, move |m, _, _| gesture_core::keys::system().iter()
         .fold(m.max_h(px(420.0)).scrollable(true), |m, (name, k)| m.item(mac(name, Some(Action::Keys((*k).into()))))));
+    let edit = set.clone();
+    menu = menu.submenu("Editing text", window, cx, move |m, _, _| gesture_core::keys::editing().iter()
+        .fold(m, |m, (name, k)| m.item(edit(name, Some(Action::Keys((*k).into()))))));
     if can_hold { menu = menu.item(set("Dictate while held", Some(Action::Record))) }
     menu = menu.item(set("Start or finish dictating", Some(Action::ToggleRecord)));
     menu = menu.item(set("Press Return", Some(Action::Confirm)))
         .item(set("Click", Some(Action::Click))).item(set("Double click", Some(Action::DoubleClick)));
-    if ghostex {
+    if let Some(app) = app {
         let set = set.clone();
-        menu = menu.submenu("Ghostex session", window, cx, move |m, _, _| {
-            let m = m.item(set("Next session", Some(Action::NextSession))).item(set("Previous session", Some(Action::PreviousSession)));
-            (1..=4).fold(m, |m, n| m.item(set(&format!("Session {n}"), Some(Action::Session(n)))))
+        menu = menu.submenu(format!("{}'s menu commands", gesture_core::config::app_name(&app)), window, cx, move |m, _, _| {
+            let m = m.max_h(px(460.0)).scrollable(true);
+            match apps::menu_commands(&app) {
+                Err(e) => m.label(e),
+                Ok(list) => {
+                    let with_keys: Vec<_> = list.into_iter().filter_map(|c| Some((c.path.join(" › "), c.keys?))).collect();
+                    if with_keys.is_empty() { return m.label("No menu commands with shortcuts") }
+                    with_keys.into_iter().fold(m, |m, (path, k)| {
+                        let shown = keys::parse(&k).map(|c| c.symbols()).unwrap_or_else(|_| k.clone());
+                        m.item(set(&format!("{path}   {shown}"), Some(Action::Keys(k))))
+                    })
+                }
+            }
         });
     }
     let open = set.clone();
-    menu = menu.submenu("Open app", window, cx, move |m, _, _| {
-        actions::running_apps().into_iter().fold(m.max_h(px(420.0)).scrollable(true), |m, a| m.item(open(&a.name, Some(Action::OpenApp(a.bundle_id)))))
+    menu = menu.submenu("Open app", window, cx, move |m, window, cx| {
+        let open2 = open.clone();
+        let m = actions::running_apps().into_iter().fold(m.max_h(px(460.0)).scrollable(true), |m, a| m.item(open(&a.name, Some(Action::OpenApp(a.bundle_id)))));
+        m.separator().submenu("Every installed app", window, cx, move |m, _, _| apps::installed_apps().into_iter()
+            .fold(m.max_h(px(460.0)).scrollable(true), |m, a| m.item(open2(&a.name, Some(Action::OpenApp(a.bundle_id))))))
     });
     menu = menu.item(text("Open link...", Text::Link)).item(text("Type text...", Text::Typing))
         .item(text("Run command...", Text::Command)).item(text("Several steps...", Text::Steps))
@@ -1010,7 +1162,7 @@ fn action_menu(menu: PopupMenu, me: WeakEntity<Editor>, slot: Slot, inherit: Opt
 
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = match self.tab { Tab::Gestures => self.gesture_list(cx), Tab::Create => self.create(cx), Tab::Controls => self.controls(cx), Tab::Tuning => self.tuning(cx), Tab::Tutorial => self.tutorial(cx), Tab::Settings => self.settings(cx) };
+        let body = if self.engine.read(cx).welcome { self.welcome(cx) } else { match self.tab { Tab::Gestures => self.gesture_list(cx), Tab::Create => self.create(cx), Tab::Controls => self.controls(cx), Tab::Tuning => self.tuning(cx), Tab::Tutorial => self.tutorial(cx), Tab::Settings => self.settings(cx) } };
         let engine = self.engine.read(cx);
         let (bad, unsaved) = (engine.config_error.clone(), engine.save_error.clone());
         let t = cx.theme();
@@ -1041,7 +1193,7 @@ impl Render for Live {
         };
         let last = e.last.filter(|(_, at)| Instant::now() - *at < Duration::from_secs(2)).map(|(ev, _)| match ev {
             Event::Do(g) | Event::End(g) => capital(&e.ctl.config.gesture_name(g)),
-            Event::Wake => "On".into(), Event::Sleep => "Off".into(), Event::Fist => "Fist".into(), Event::Scroll(_) | Event::ScrollBy(_) => "Scrolling".into(),
+            Event::Wake => "On".into(), Event::Sleep => "Off".into(), Event::Fist => "Fist".into(), Event::Scroll(_) => "Scrolling".into(),
             Event::Click(1) => "Click".into(), Event::Click(_) => "Double click".into(), Event::RightClick => "Right click".into(),
             Event::Grab | Event::Move(..) | Event::Look(_) | Event::Release => "Cursor".into(),
             Event::DragStart | Event::DragEnd => "Drag".into(), Event::Zoom(_) => "Zoom".into(),
@@ -1050,7 +1202,7 @@ impl Render for Live {
         let color = state_color(if e.ctl.is_recording() { State::Recording } else if e.ctl.rec.awake { State::Awake } else { State::Asleep });
         div().flex().flex_col().gap_2()
             .child(div().relative().w_full().h(px(178.0)).rounded_lg().overflow_hidden().bg(rgb(INK))
-                .child(drawing(&e.scene, color))
+                .child(drawing(&e.scene, color, e.ctl.config.show_face))
                 .children(last.map(|t| div().absolute().bottom_2().left_2().px_2().py_0p5().rounded_md().bg(color.opacity(0.3))
                     .text_color(white()).text_sm().child(t))))
             .child(div().text_sm().child(seeing))

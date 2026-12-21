@@ -33,9 +33,26 @@ cp vendor/hand_landmarker.task vendor/face_landmarker.task "$app/Contents/Resour
 unzip -p vendor/mediapipe-1.4.0.whl mediapipe/tasks/c/libmediapipe.dylib > "$app/Contents/Resources/libmediapipe.dylib"
 
 # A real signing identity lets macOS remember Camera and Accessibility access between builds.
-# Without one the app still runs, but you'll be asked again after each rebuild.
-identity=${SIGN_IDENTITY:-$(security find-identity -v -p codesigning | awk '/Developer ID Application|Apple Development/ {print $2; exit}')}
-for f in "$app/Contents/Resources/libmediapipe.dylib" "$app"; do codesign --force --sign "${identity:--}" "$f"; done
+# Without one the app still runs, but you'll be asked again after each rebuild. A Developer ID
+# identity also turns on the hardened runtime, which notarizing needs.
+identity=${SIGN_IDENTITY:-$(security find-identity -v -p codesigning | awk '/Developer ID Application/ {print $2; exit}')}
+identity=${identity:-$(security find-identity -v -p codesigning | awk '/Apple Development/ {print $2; exit}')}
+hardened=()
+security find-identity -v -p codesigning | grep "${identity:-none}" | grep -q "Developer ID Application" && hardened=(--options runtime --timestamp --entitlements entitlements.plist)
+codesign --force --sign "${identity:--}" ${hardened[1,3]} "$app/Contents/Resources/libmediapipe.dylib"
+codesign --force --sign "${identity:--}" "${hardened[@]}" "$app"
 codesign --verify --deep --strict "$app"
 echo "Built $PWD/$app"
 [[ -n $identity ]] || echo "Signed without an identity."
+
+# Notarizing lets the app open on other Macs without a warning. Set NOTARY_PROFILE to a profile
+# made once with: xcrun notarytool store-credentials <profile> --apple-id <you> --team-id <team>
+if [[ -n ${NOTARY_PROFILE:-} ]]; then
+  (( ${#hardened} )) || { echo "Notarizing needs a Developer ID Application certificate."; exit 1; }
+  zip="dist/Gesture-Control-notarize.zip"
+  ditto -c -k --keepParent "$app" "$zip"
+  xcrun notarytool submit "$zip" --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun stapler staple "$app"
+  rm -f "$zip"
+  spctl --assess --type execute --verbose "$app"
+fi

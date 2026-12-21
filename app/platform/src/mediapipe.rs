@@ -1,5 +1,5 @@
 //! MediaPipe's hand and face landmarkers through its C interface, loaded at runtime.
-//! Struct layouts follow mediapipe 1.4.0; the library ships inside the app so the two always match.
+//! Struct layouts follow mediapipe 1.4.0; the library ships with the app so the two always match.
 use gesture_core::poses::{Face, Point};
 use libloading::Library;
 use std::ffi::{CStr, CString, c_char, c_float, c_int, c_void};

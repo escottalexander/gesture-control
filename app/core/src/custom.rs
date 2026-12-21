@@ -204,8 +204,9 @@ pub struct Try {
     duration: f64,
     shape: Option<Vec<f32>>,
     pose: Option<Pose>,
-    /// Everything seen during the try, for replaying it.
+    /// Everything seen during the try, for replaying it, and when each frame was.
     pub clip: Vec<Scene>,
+    pub times: Vec<f64>,
     /// The frames of `clip` that make up the gesture; the still parts before and after are cut.
     pub kept: (usize, usize),
 }
@@ -240,6 +241,10 @@ impl Recorder {
     pub fn count(&self) -> usize { self.tries.len() }
     pub fn tries(&self) -> &[Try] { &self.tries }
     pub fn name(&self) -> &str { &self.name }
+    pub fn parts(&self) -> Parts { self.parts }
+    pub fn kind(&self) -> Kind { self.kind }
+    /// What the person is being asked to do right now.
+    pub fn prompt(&self) -> String { let v = self.view(); format!("{}. {}", v.title, v.message) }
     /// Throws away one try and records another in its place.
     pub fn redo(&mut self, i: usize) {
         if i < self.tries.len() { self.tries.remove(i); }
@@ -302,7 +307,8 @@ impl Recorder {
         let pose = poses.iter().find(|p| poses.iter().filter(|q| q == p).count() * 2 > poses.len()).copied();
         let clip: Vec<Scene> = snaps.iter().map(|s| s.scene.clone()).collect();
         let kept = (0, clip.len().saturating_sub(1));
-        self.tries.push(Try { sample, duration: 0.0, shape: None, pose, clip, kept });
+        let times = snaps.iter().map(|s| s.t).collect();
+        self.tries.push(Try { sample, duration: 0.0, shape: None, pose, clip, times, kept });
         Ok(())
     }
 
@@ -327,7 +333,35 @@ impl Recorder {
         let clip: Vec<Scene> = snaps.iter().map(|s| s.scene.clone()).collect();
         let index = |t: f64| snaps.iter().position(|s| s.t >= t).unwrap_or(snaps.len().saturating_sub(1));
         let kept = (index(from), index(to));
-        self.tries.push(Try { sample: path, duration: to - from, shape, pose: None, clip, kept });
+        let times = snaps.iter().map(|s| s.t).collect();
+        self.tries.push(Try { sample: path, duration: to - from, shape, pose: None, clip, times, kept });
+        Ok(())
+    }
+
+    /// Keeps only frames `from` to `to` of a try, counted from 0, and learns the gesture from those.
+    pub fn trim(&mut self, i: usize, from: usize, to: usize) -> Result<(), String> {
+        let (kind, parts) = (self.kind, self.parts);
+        let t = self.tries.get_mut(i).ok_or("There's no such try")?;
+        if from >= to || to >= t.clip.len() { return Err(format!("Frames must run from 0 to {}, start before end", t.clip.len().saturating_sub(1))) }
+        let snaps: Vec<Snap> = (from..=to).map(|k| Snap { t: t.times[k], scene: t.clip[k].clone() }).collect();
+        match kind {
+            Kind::Hold => {
+                let seen: Vec<_> = snaps.iter().filter_map(|s| features(&s.scene, parts)).collect();
+                if seen.len() * 2 < snaps.len() || seen.is_empty() { return Err(format!("Too few of those frames show {}", parts.need())) }
+                t.sample = medians(&seen);
+            }
+            Kind::Move => {
+                let all: Vec<&Snap> = snaps.iter().collect();
+                let (a, b) = (t.times[from], t.times[to]);
+                if b - a < 0.25 { return Err("That's too short for a movement".into()) }
+                let path = resample(&places(&all, parts), a, b).ok_or("Too much of that part is missing")?;
+                if extent(&path) < smallest(parts) { return Err("That part moves too little to tell from fidgeting".into()) }
+                t.sample = path;
+                t.duration = b - a;
+                t.shape = (parts != Parts::Face).then(|| average_shape(&all));
+            }
+        }
+        t.kept = (from, to);
         Ok(())
     }
 

@@ -7,5 +7,7 @@ pub mod demo;
 pub mod hand3d;
 pub mod keys;
 pub mod poses;
+pub mod practice;
 pub mod recognizer;
+pub mod replay;
 pub mod tutorial;

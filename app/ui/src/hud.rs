@@ -5,7 +5,6 @@ use gesture_core::demo::Demo;
 use gesture_core::hand3d::{Mark, Solid};
 use gesture_core::poses::{BONES, Face, Hand, Point, Scene};
 use gpui::{prelude::*, *};
-use objc2_app_kit::{NSView, NSWindowCollectionBehavior};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 pub const WIDTH: f32 = 460.0;
@@ -16,13 +15,13 @@ pub fn state_color(state: State) -> Hsla {
 }
 
 /// Line drawings, so you can see what is in view. Never a camera picture.
-pub fn drawing(scene: &Scene, color: Hsla) -> impl IntoElement { paint(scene_shapes(scene, color)) }
+pub fn drawing(scene: &Scene, color: Hsla, face: bool) -> impl IntoElement { paint(scene_shapes(scene, color, face)) }
 
-fn scene_shapes(scene: &Scene, color: Hsla) -> Shapes {
+fn scene_shapes(scene: &Scene, color: Hsla, face: bool) -> Shapes {
     let line = |pts: &[Point], aspect: f32, ids: &[usize]| ids.iter().filter_map(|&i| pts.get(i)).map(|p| (p.0 / aspect, p.1)).collect::<Vec<_>>();
     let hand = |h: &Hand| BONES.iter().map(|(a, b)| line(&h.pts, h.aspect, &[*a, *b])).collect::<Vec<_>>();
     let mut shapes = vec![];
-    if let Some(f) = &scene.face { shapes.extend(face_shapes(f, color, |ids| line(&f.pts, f.aspect, ids), 1.0)) }
+    if let Some(f) = scene.face.as_ref().filter(|_| face) { shapes.extend(face_shapes(f, color, |ids| line(&f.pts, f.aspect, ids), 1.0)) }
     if let Some(h) = &scene.other { shapes.push((hand(h), color.opacity(0.6), 2.0)) }
     if let Some(h) = &scene.hand { shapes.push((hand(h), color, 2.0)) }
     shapes
@@ -37,7 +36,7 @@ pub fn replay(clip: std::rc::Rc<Vec<Scene>>, kept: (usize, usize), color: Hsla) 
         let i = ((t * 30.0) as usize) % (clip.len() + 15); // a short pause before it repeats
         let i = i.min(clip.len() - 1);
         let inside = (kept.0..=kept.1).contains(&i);
-        stroke(window, b, &scene_shapes(&clip[i], if inside { color } else { color.opacity(0.3) }));
+        stroke(window, b, &scene_shapes(&clip[i], if inside { color } else { color.opacity(0.3) }, true));
         window.request_animation_frame();
     }).size_full()
 }
@@ -169,7 +168,10 @@ impl Hud {
     }
 }
 
+/// The panel shows on every desktop and lets clicks through to what's under it.
+#[cfg(target_os = "macos")]
 fn let_clicks_through(window: &Window) {
+    use objc2_app_kit::{NSView, NSWindowCollectionBehavior};
     let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
     let RawWindowHandle::AppKit(h) = handle.as_raw() else { return };
     // SAFETY: GPUI gives a live NSView, and this runs on the main thread.
@@ -181,6 +183,22 @@ fn let_clicks_through(window: &Window) {
             | NSWindowCollectionBehavior::FullScreenAuxiliary | NSWindowCollectionBehavior::Stationary);
     }
 }
+#[cfg(target_os = "windows")]
+fn let_clicks_through(window: &Window) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+    let RawWindowHandle::Win32(h) = handle.as_raw() else { return };
+    let hwnd = h.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+    // SAFETY: GPUI gives a live window handle, and this runs on its thread.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | (WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST) as isize);
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+/// Linux window managers decide for themselves; the panel is a pop-up, which most keep on top.
+#[cfg(target_os = "linux")]
+fn let_clicks_through(_window: &Window) {}
 
 impl Render for Hud {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -193,7 +211,7 @@ impl Render for Hud {
         let panel = div().flex().gap_3().p_3p5().w_full().rounded(px(16.0)).bg(rgba(0x111917f0)).text_color(white())
             .child(
                 div().relative().flex_none().w(px(120.0)).h(px(90.0)).rounded_md().overflow_hidden().bg(rgba(0xffffff12))
-                    .child(drawing(&engine.scene, color))
+                    .child(drawing(&engine.scene, color, engine.ctl.config.show_face))
                     .child(div().absolute().bottom_1().left_1p5().text_size(px(11.0)).text_color(rgb(0xd5e2de)).child(pose)),
             )
             .child(

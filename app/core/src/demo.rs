@@ -100,6 +100,8 @@ pub fn gesture(g: Gesture, mine: Option<&Custom>, t: f32) -> Demo {
         Gesture::Two => held(two(), u, "Raise two fingers with your hand upright, flat to the camera and still, for half a second."),
         Gesture::ThumbsUp => held(h3::thumbs_up(), u, "A thumbs up, held still for a moment."),
         Gesture::ThumbsDown => held(h3::thumbs_down(), u, "A thumbs down, held still for a moment."),
+        Gesture::ThumbLeft => held(h3::thumb_left(), u, "A fist with your thumb pointing left, like the arrow on the delete key. Held, it keeps deleting."),
+        Gesture::RockOn => held(h3::fingers_up([true, false, false, true]), u, "Index and little finger up, the middle two curled, held still for a moment."),
         Gesture::BothPalms => {
             let rise = 0.12 * (1.0 - ramp(u, 0.0, 0.18));
             let hands = vec![left_hand(&h3::palm(), (0.27, 0.6 + rise), SIZE * 0.62), hand(&h3::palm(), (0.73, 0.6 + rise), SIZE * 0.62)];
@@ -125,7 +127,7 @@ pub fn basic(b: Basic, t: f32) -> Demo {
     let u = (t % LOOP) / LOOP;
     let at = (0.5, 0.62);
     match b {
-        Basic::TurnOn => held(h3::palm(), u, "Raise your hand, fingers up, thumb out or alongside, and hold it still for half a second."),
+        Basic::TurnOn => held(h3::palm(), u, "Raise your hand straight up, palm flat to the camera, and hold it still for a full second."),
         Basic::TurnOff => {
             let p = hand_between(&h3::palm(), &h3::fist(), ramp(u, 0.35, 0.55), at, SIZE);
             Demo { hands: if u < 0.9 { vec![p] } else { vec![] }, faint: vec![], caption: "Show an open hand, then curl it into a fist.".into() }
@@ -159,23 +161,12 @@ pub fn basic(b: Basic, t: f32) -> Demo {
             let to = h3::pinch().with_finger(1, [65.0, 70.0, 35.0]);
             Demo { hands: vec![hand_between(&h3::pinch(), &to, bend, at, SIZE)], faint: vec![], caption: "While pinching, touch your middle finger to the pinch to right click.".into() }
         }
-        Basic::Scroll(style) => {
-            let caption = style.how().to_string();
-            let (spec, lift) = match style {
-                // Seen from the side: pointing at the screen (the line), then tilting up and holding, then down.
-                ScrollWith::Point => {
-                    let tilt = 30.0 * (ramp(u, 0.15, 0.3) - ramp(u, 0.45, 0.55) - ramp(u, 0.6, 0.75));
-                    let spec = one().turned([(0, 90.0 - tilt), (1, -80.0), (2, 0.0)]);
-                    let screen = vec![vec![(0.1, 0.25), (0.1, 0.75)]];
-                    return Demo { hands: vec![hand(&spec, (0.5, 0.6), SIZE).centred((0.58, 0.5))], faint: screen, caption };
-                }
-                ScrollWith::TwoFingers => (two(), ramp(u, 0.1, 0.4) - ramp(u, 0.55, 0.85)),
-                // Up and hold, back to the middle, down and hold.
-                ScrollWith::OneFinger => (one(), ramp(u, 0.15, 0.3) - ramp(u, 0.45, 0.55) - ramp(u, 0.6, 0.75)),
-                _ => (h3::bunch(), ramp(u, 0.15, 0.3) - ramp(u, 0.45, 0.55) - ramp(u, 0.6, 0.75)),
-            };
-            let here = (at.0, at.1 - 0.1 * lift);
-            Demo { hands: vec![hand(&spec, here, SIZE)], faint: vec![], caption }
+        // Seen from the side: pointing at the screen (the line), then tilting up and holding, then down.
+        Basic::Scroll(_) => {
+            let tilt = 30.0 * (ramp(u, 0.15, 0.3) - ramp(u, 0.45, 0.55) - ramp(u, 0.6, 0.75));
+            let spec = one().turned([(0, 90.0 - tilt), (1, -80.0), (2, 0.0)]);
+            let screen = vec![vec![(0.1, 0.25), (0.1, 0.75)]];
+            Demo { hands: vec![hand(&spec, (0.5, 0.6), SIZE).centred((0.58, 0.5))], faint: screen, caption: ScrollWith::Point.how().into() }
         }
         Basic::TwoHands => {
             let apart = 0.1 + 0.12 * ramp(u, 0.25, 0.7);

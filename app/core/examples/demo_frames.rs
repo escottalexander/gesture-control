@@ -11,7 +11,7 @@ fn main() {
     }
     for (n, b) in [("turn on", Basic::TurnOn), ("turn off", Basic::TurnOff), ("cursor", Basic::Cursor), ("touch click", Basic::Click(ClickFinger::Touch)),
                    ("ring flick", Basic::Click(ClickFinger::Ring)), ("right click", Basic::RightClick), ("two hands", Basic::TwoHands),
-                   ("point scroll", Basic::Scroll(ScrollWith::Point)), ("fingertips", Basic::Scroll(ScrollWith::Fingertips))] {
+                   ("point scroll", Basic::Scroll(ScrollWith::Point))] {
         shows.push((n.into(), Box::new(move |t| demo::basic(b, t))));
     }
     let moments: Vec<f32> = std::env::args().nth(2).map_or(vec![0.45], |m| m.split(',').map(|x| x.parse().unwrap()).collect());

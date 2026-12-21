@@ -1,5 +1,5 @@
 [workspace]
-members = ["core", "mac", "ui"]
+members = ["core", "platform", "ui"]
 resolver = "3"
 
 # gpui-macros 0.3.0 uses an unstable Rust feature in code that only exists when debug checks are on.

@@ -1,7 +1,7 @@
 //! Decides what each gesture does. Returns effects for the app to carry out, and is told the
 //! outcome through `on_reply`, so it never touches the Mac itself.
-use crate::config::{Action, COMBO_WITHIN, Config, GHOSTEX, Gesture, ScrollWith};
-use crate::custom::Custom;
+use crate::config::{Action, COMBO_WITHIN, Config, Gesture, ScrollWith};
+use crate::custom::{Custom, Kind};
 use crate::keys;
 use crate::recognizer::{Event, Miss, Recognizer};
 
@@ -14,8 +14,6 @@ pub enum Effect {
     DictateStart,
     DictateStop,
     DictateCancel,
-    ListSessions,
-    FocusSession(String),
     Keys(String),
     Type(String),
     /// Scroll events go to whatever is under the pointer, so make sure that's the front window.
@@ -36,12 +34,9 @@ pub enum Effect {
 pub enum Reply {
     DictateStarted(Result<(), String>),
     Pasted(Result<(), String>),
-    Sessions(Result<Vec<Session>, String>),
     Failed(String),
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Session { pub id: String, pub title: String }
 
 #[derive(Clone, Debug, PartialEq)]
 enum Pending {
@@ -62,9 +57,13 @@ pub struct View {
 }
 
 const ASLEEP: &str = "Hold up an open palm to start";
-/// Pixels per palm length when dragging to scroll, as a share of the scroll speed.
-const DRAG_SCROLL: f32 = 0.45;
 struct Holding { gesture: Gesture, action: Action }
+/// A deleting key pressed again and again while its gesture is held.
+struct Repeat { gesture: Gesture, keys: String, next: f64, stop: f64 }
+/// Like a held key: a pause, then quick presses, never for longer than the limit.
+const REPEAT_AFTER: f64 = 0.5;
+const REPEAT_EVERY: f64 = 0.08;
+const REPEAT_LIMIT: f64 = 15.0;
 
 /// The first gesture of a combo, waiting to see whether the second follows.
 struct Waiting { first: Gesture, action: Option<Action>, until: f64 }
@@ -74,8 +73,6 @@ pub struct Controller {
     pub rec: Recognizer,
     front: String,
     front_name: String,
-    sessions: Vec<Session>,
-    selected: Option<usize>,
     recording: bool,
     transcribing: bool,
     recording_in: String,
@@ -83,6 +80,7 @@ pub struct Controller {
     message: String,
     last_scroll: Option<f64>,
     holding: Vec<Holding>,
+    repeat: Option<Repeat>,
     waiting: Option<Waiting>,
     dragging: bool,
     recording_since: f64,
@@ -95,7 +93,7 @@ pub struct Controller {
 impl Controller {
     pub fn new(config: Config) -> Self {
         let rec = Recognizer::new(config.timing.clone(), config.motion.clone());
-        let mut me = Controller { config, rec, front: String::new(), front_name: String::new(), sessions: vec![], selected: None,
+        let mut me = Controller { config, rec, repeat: None, front: String::new(), front_name: String::new(),
                      recording: false, transcribing: false, recording_in: String::new(), pending: None,
                      message: ASLEEP.into(), last_scroll: None,
                      holding: vec![], waiting: None, dragging: false, recording_since: 0.0, help_until: None, last_hint: f64::MIN, out: vec![] };
@@ -133,7 +131,7 @@ impl Controller {
 
     /// Let go of everything: the mouse button, held keys and any recording.
     pub fn release_all(&mut self) -> Vec<Effect> {
-        self.holding.clear();
+        (self.holding, self.repeat) = (vec![], None);
         if std::mem::take(&mut self.dragging) { self.out.push(Effect::MouseUp) }
         self.waiting = None;
         if self.recording { self.discard() }
@@ -149,17 +147,23 @@ impl Controller {
             match w.action { Some(a) => self.run(w.first, a, now), None => self.message = "No combo".into() }
         }
         self.rec.can_discard = self.pending.is_some();
+        // Not while it's out of sight, so nothing more is deleted once the hand drops.
+        let shown = self.repeat.as_ref().is_some_and(|r| self.rec.showing_now(r.gesture));
+        if let Some(r) = self.repeat.as_mut().filter(|r| now >= r.next && shown) {
+            r.next = now + REPEAT_EVERY;
+            self.out.push(Effect::Keys(r.keys.clone()));
+        }
+        if self.repeat.as_ref().is_some_and(|r| now > r.stop || !self.rec.awake) { self.repeat = None }
         std::mem::take(&mut self.out)
     }
 
     pub fn is_recording(&self) -> bool { self.recording }
 
     pub fn on_event(&mut self, event: Event, now: f64) -> Vec<Effect> {
-        if !matches!(event, Event::Scroll(_) | Event::ScrollBy(_)) { self.last_scroll = None }
+        if !matches!(event, Event::Scroll(_)) { self.last_scroll = None }
         match event {
             Event::Wake => {
                 self.say("Ready", Sound::Wake);
-                self.out.push(Effect::ListSessions);
             }
             Event::Sleep => {
                 self.pending = None;
@@ -167,7 +171,6 @@ impl Controller {
             }
             Event::Fist => self.cancel(),
             Event::Scroll(v) => self.scroll(v, now),
-            Event::ScrollBy(by) => self.scroll_by(by, now),
             Event::Do(g) if self.rec.modified => match self.config.modified_action(&self.front, g).cloned() {
                 Some(a) => self.run(g, a, now),
                 None => self.message = format!("{} with the modifier does nothing here", capital(&self.config.gesture_name(g))),
@@ -231,6 +234,14 @@ impl Controller {
         std::mem::take(&mut self.out)
     }
 
+    /// Carries out an action straight away, as if a gesture had asked for it. Not for actions that
+    /// last as long as a gesture is held.
+    pub fn do_action(&mut self, action: Action, now: f64) -> Result<Vec<Effect>, String> {
+        if action.needs_holding() || action == Action::Help { return Err(format!("\"{action}\" lasts as long as a gesture is held, so it can't be run on its own")) }
+        self.run(Gesture::Custom(u32::MAX), action, now);
+        Ok(std::mem::take(&mut self.out))
+    }
+
     /// Carries out what a gesture is set to do.
     fn run(&mut self, g: Gesture, action: Action, now: f64) {
         match action {
@@ -248,7 +259,14 @@ impl Controller {
                 self.pending = None;
                 self.say(ASLEEP, Sound::Cancel);
             }
-            a => self.perform(a),
+            a => {
+                // Only a gesture that is held and let go can repeat: swipes and movements are over at once.
+                let held = !g.is_swipe() && !matches!(g, Gesture::Custom(id) if self.config.custom.iter().any(|c| c.id == id && c.kind == Kind::Move));
+                if let Action::Keys(k) = &a && held && keys::repeats(k) {
+                    self.repeat = Some(Repeat { gesture: g, keys: k.clone(), next: now + REPEAT_AFTER, stop: now + REPEAT_LIMIT });
+                }
+                self.perform(a)
+            }
         }
     }
 
@@ -267,6 +285,7 @@ impl Controller {
     }
 
     fn end(&mut self, gesture: Gesture, now: f64) {
+        if self.repeat.as_ref().is_some_and(|r| r.gesture == gesture) { self.repeat = None }
         let (ended, rest) = std::mem::take(&mut self.holding).into_iter().partition(|h| h.gesture == gesture);
         self.holding = rest;
         for h in ended as Vec<Holding> {
@@ -293,12 +312,6 @@ impl Controller {
             Action::Nothing | Action::ToggleRecord | Action::Help | Action::Record
                 | Action::Click | Action::DoubleClick | Action::TurnOff => {}
             Action::Confirm => self.confirm(),
-            Action::Session(n) => match n <= self.sessions.len() {
-                true => self.select(n - 1),
-                false => self.message = format!("There is no session {n}"),
-            },
-            Action::NextSession => self.step(1),
-            Action::PreviousSession => self.step(-1),
             Action::Steps(steps) => steps.into_iter().for_each(|s| self.perform(s)),
             a => {
                 self.say(capital(&describe(&a)), Sound::Select);
@@ -314,31 +327,6 @@ impl Controller {
         }
     }
 
-    fn step(&mut self, by: isize) {
-        let n = self.sessions.len() as isize;
-        if n == 0 { self.message = "No Ghostex sessions found".into(); return }
-        let next = match self.selected {
-            Some(i) => (i as isize + by).rem_euclid(n),
-            None => if by > 0 { 0 } else { n - 1 },
-        };
-        self.select(next as usize);
-    }
-
-    fn select(&mut self, i: usize) {
-        self.selected = Some(i);
-        self.say("Ready to dictate", Sound::Select);
-        self.out.push(Effect::FocusSession(self.sessions[i].id.clone()));
-    }
-
-    /// Palm lengths moved, as pixels.
-    fn scroll_by(&mut self, by: f32, now: f64) {
-        match self.last_scroll.replace(now) {
-            None => self.out.push(Effect::PointAtFrontWindow),
-            Some(_) => self.out.push(Effect::Scroll(by * self.config.motion.scroll_speed * DRAG_SCROLL)),
-        }
-        self.message = "Scrolling".into();
-    }
-
     fn scroll(&mut self, value: f32, now: f64) {
         match self.last_scroll.replace(now) {
             None => self.out.push(Effect::PointAtFrontWindow),
@@ -351,8 +339,6 @@ impl Controller {
     }
 
     // ---- recording ----
-    fn in_ghostex(&self) -> bool { self.front.eq_ignore_ascii_case(GHOSTEX) }
-
     fn start_recording(&mut self, how_to_stop: &str, now: f64) {
         if self.transcribing { self.message = "Still transcribing the last one".into(); return }
         (self.recording, self.recording_since, self.pending) = (true, now, None);
@@ -419,16 +405,6 @@ impl Controller {
                     }
                 }
             }
-            Reply::Sessions(Err(e)) => if self.in_ghostex() { self.message = format!("Couldn't list sessions: {e}") },
-            Reply::Sessions(Ok(list)) => {
-                let current = self.selected.map(|i| self.sessions[i].id.clone());
-                let (mut pinned, mut rest) = (vec![], vec![]);
-                for s in list { if self.config.pinned_sessions.contains(&s.id) { pinned.push(s) } else { rest.push(s) } }
-                pinned.sort_by_key(|s| self.config.pinned_sessions.iter().position(|p| *p == s.id));
-                pinned.append(&mut rest);
-                self.sessions = pinned;
-                self.selected = self.sessions.iter().position(|s| Some(&s.id) == current.as_ref());
-            }
             Reply::Failed(e) => self.say(e, Sound::Error),
         }
         std::mem::take(&mut self.out)
@@ -450,14 +426,7 @@ impl Controller {
             State::Awake if self.front_name.is_empty() => "Awake",
             State::Awake => &self.front_name,
         };
-        let mut lines = vec![];
-        if self.in_ghostex() && state != State::Asleep {
-            let first = self.selected.map_or(0, |i| i.saturating_sub(3));
-            for (i, s) in self.sessions.iter().enumerate().skip(first).take(4) {
-                lines.push((format!("{}  {}", i + 1, s.title), self.selected == Some(i)));
-            }
-        }
-        View { state, title: title.into(), lines, message: self.message.clone() }
+        View { state, title: title.into(), lines: vec![], message: self.message.clone() }
     }
 }
 
@@ -489,7 +458,7 @@ impl Controller {
 pub fn describe(a: &Action) -> String {
     match a {
         Action::Nothing => "nothing".into(),
-        Action::Keys(k) => match keys::mac_name(k) {
+        Action::Keys(k) => match keys::system_name(k) {
             Some(name) => name.to_lowercase(),
             None => format!("press {}", keys::parse(k).map_or(k.clone(), |c| c.symbols())),
         },
@@ -501,12 +470,9 @@ pub fn describe(a: &Action) -> String {
         Action::DoubleClick => "double click".into(),
         Action::TurnOff => "turn gestures off".into(),
         Action::Confirm => "send, or press Return".into(),
-        Action::OpenApp(b) => format!("open {}", crate::config::preset(b).map_or(b.clone(), |p| p.name)),
+        Action::OpenApp(b) => format!("open {}", crate::config::app_name(b)),
         Action::OpenUrl(u) => format!("open {u}"),
         Action::Run(c) => format!("run {c}"),
-        Action::Session(n) => format!("pick session {n}"),
-        Action::NextSession => "next session".into(),
-        Action::PreviousSession => "previous session".into(),
         Action::Steps(s) => s.iter().map(describe).collect::<Vec<_>>().join(", then "),
     }
 }

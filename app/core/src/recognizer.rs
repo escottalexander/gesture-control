@@ -16,8 +16,6 @@ pub enum Event {
     End(Gesture),
     /// Scroll at this rate: positive is up.
     Scroll(f32),
-    /// Scroll this far, in palm lengths: positive is up.
-    ScrollBy(f32),
     /// A pinch took hold of the cursor, moved it (in palm lengths), and let go.
     Grab,
     Move(f32, f32),
@@ -63,13 +61,11 @@ struct Track {
     /// When the hand came into view, so a hand arriving isn't a swipe.
     hand_since: Option<f64>,
     still_since: Option<f64>,
-    scroll_anchor: Option<f32>,
-    scroller: Option<Scroller>,
     point: Option<Pointing>,
     last_hand: Option<f64>,
     /// A fist seen while the finger was just on the chin: when it began and where.
     chin_fist: Option<(f64, Point)>,
-    /// Where and since when the hand has stayed put, for finger counts.
+    /// Where and since when the hand has stayed put, for finger counts and turning on.
     still_at: Option<(f64, Point)>,
     /// Just swiped: the open hand that did it doesn't also count as four fingers.
     after_swipe: bool,
@@ -85,8 +81,6 @@ struct Track {
     rested_at: f64,
 }
 
-/// Following the hand for dragging to scroll.
-struct Scroller { steady: Steadier, start: Point, moving: bool }
 /// A finger pointing at the screen: since when, when it last looked like one, and its lean, smoothed.
 #[derive(Clone, Copy)]
 struct Pointing { since: f64, seen: f64, lean: f32 }
@@ -99,8 +93,6 @@ const POINT_UP_RANGE: f32 = 0.5;
 const POINT_DOWN_RANGE: f32 = 0.9;
 /// A point that stops looking like one for this long has ended; shorter is a blurred frame.
 const POINT_GONE: f64 = 0.3;
-/// Dragging starts once the hand has moved this far, in palm lengths, so the bounce of walking doesn't scroll.
-const SCROLL_START: f32 = 0.15;
 
 /// Scrolling speed for a pointing finger's lean: positive scrolls up, at 1 the usual full speed.
 pub fn point_speed(lean: f32) -> Option<f32> {
@@ -148,7 +140,7 @@ impl Toucher {
     fn new(gap: f32) -> Self { Toucher { touching: gap < UNTOUCH, rest: gap.max(UNTOUCH) } }
 }
 
-/// Finger counts only count once the hand stays within this many palm lengths: moving, it's on its way somewhere.
+/// Finger counts, and the palm that turns gestures on, only count once the hand stays within this many palm lengths: moving, it's on its way somewhere.
 const COUNT_STILL: f32 = 0.35;
 /// A pinch only starts the cursor below this speed, in palm lengths a second.
 const PINCH_STILL: f32 = 2.5;
@@ -279,6 +271,16 @@ impl Steadier {
     pub fn at(&self) -> Point { self.smooth.at }
 }
 
+/// The hand holding the modifier pose, and where the other one was last seen.
+struct ModifierHand { at: Point, since: f64, seen: f64, changed: Option<f64>, main: Option<Point> }
+/// How long the modifier pose has to show before it counts.
+const MODIFIER_HOLD: f64 = 0.15;
+/// How long it can be out of sight, or look like another shape, before it stops counting.
+const MODIFIER_LOST: f64 = 0.5;
+const MODIFIER_CHANGED: f64 = 0.25;
+/// Two hands share the picture, so there is less room to sweep.
+const MODIFIED_SWIPE: f32 = 0.8;
+
 #[derive(Default)]
 struct Held { gesture: Option<Gesture>, since: f64, seen: f64, fired: bool }
 
@@ -298,7 +300,7 @@ pub struct Recognizer {
     pub tweaks: BTreeMap<Gesture, Tweak>,
     /// The other hand is holding the modifier pose.
     pub modified: bool,
-    modifier_seen: Option<(f64, f64)>,
+    modifier_hand: Option<ModifierHand>,
     /// Watches for a turn-on gesture of your choosing.
     wake: Held,
     /// Awake, but looking away.
@@ -321,6 +323,8 @@ pub struct Recognizer {
     near: Option<Near>,
     near_hinted: bool,
     last_own: f64,
+    /// The latest frame.
+    now: f64,
 }
 
 fn opposite(g: Gesture) -> Gesture {
@@ -344,6 +348,8 @@ fn pose_gesture(pose: Pose) -> Option<Gesture> {
         Pose::Two => Gesture::Two,
         Pose::Thumb => Gesture::ThumbsUp,
         Pose::ThumbDown => Gesture::ThumbsDown,
+        Pose::ThumbLeft => Gesture::ThumbLeft,
+        Pose::RockOn => Gesture::RockOn,
         Pose::Chin => Gesture::Chin,
         _ => return None,
     })
@@ -373,9 +379,9 @@ impl Recognizer {
     pub fn new(timing: Timing, motion: Motion) -> Self {
         Recognizer { timing, motion, awake: false, keep_awake: false, customs: vec![], toggles: vec![],
                      pause_when_away: true, click_finger: ClickFinger::Ring, controls: Controls::default(), tweaks: BTreeMap::new(), modified: false,
-                     modifier_seen: None, wake: Held::default(), paused: false, recording: false, can_discard: false, t: Track::default(),
+                     modifier_hand: None, wake: Held::default(), paused: false, recording: false, can_discard: false, t: Track::default(),
                      palm_ready: None, pinch: None, last_click: None, own: Held::default(), both: Held::default(),
-                     recent: VecDeque::new(), last_turn: 0.0, away_since: None, blocked: BTreeMap::new(), gait: Gait::new(), near: None, near_hinted: false, last_own: f64::MIN }
+                     recent: VecDeque::new(), last_turn: 0.0, away_since: None, blocked: BTreeMap::new(), gait: Gait::new(), near: None, near_hinted: false, last_own: f64::MIN, now: 0.0 }
     }
 
     /// While dictating, only the end of the gesture, a fist, and start/finish gestures count.
@@ -384,11 +390,18 @@ impl Recognizer {
     /// Forget everything in progress. Anything being held is the caller's to let go of.
     pub fn reset(&mut self) {
         (self.t, self.pinch, self.palm_ready, self.paused, self.away_since) = (Track::default(), None, None, false, None);
-        (self.own, self.both, self.wake, self.modifier_seen, self.modified) = (Held::default(), Held::default(), Held::default(), None, false);
+        (self.own, self.both, self.wake, self.modifier_hand, self.modified) = (Held::default(), Held::default(), Held::default(), None, false);
         self.recent.clear();
     }
 
+    /// Whether this held gesture is in view in the latest frame, rather than just not yet ended.
+    pub fn showing_now(&self, g: Gesture) -> bool {
+        let pose = self.t.pose.and_then(pose_gesture) == Some(g) && self.t.seen >= self.now;
+        pose || self.own.gesture == Some(g) && self.own.seen >= self.now
+    }
+
     pub fn update(&mut self, scene: &Scene, now: f64) -> Vec<Event> {
+        self.now = now;
         let mut events = vec![];
         self.notice_away(scene, now);
         let empty = Scene::default();
@@ -543,25 +556,66 @@ impl Recognizer {
 
     // ---- the modifier hand ----
     /// Takes the hand holding the modifier pose out of the picture, and notes whether it is there.
+    /// Once it counts, that hand is followed by where it is rather than by its shape, since a fist is
+    /// often misread for a frame or two and a moving hand blurs away.
     fn split_modifier(&mut self, scene: &Scene, now: f64) -> Scene {
-        let pose = match self.controls.modifier {
+        let want = match self.controls.modifier {
             Modifier::Off => None, Modifier::Fist => Some(Pose::Fist), Modifier::Palm => Some(Pose::Palm), Modifier::OneFinger => Some(Pose::One),
         };
-        let mut s = scene.clone();
-        let is = |h: &Option<Hand>| pose.is_some() && h.as_ref().is_some_and(|h| Some(h.pose) == pose);
-        let seen = self.awake && s.hand.is_some() && s.other.is_some() && self.pinch.is_none() && (is(&s.other) || is(&s.hand));
-        if seen {
-            if !is(&s.other) { std::mem::swap(&mut s.hand, &mut s.other) }
-            s.other = None;
-        }
-        self.modifier_seen = match (seen, self.modifier_seen) {
-            (true, None) => Some((now, now)),
-            (true, Some((since, _))) => Some((since, now)),
-            (false, Some((_, last))) if now - last > 0.3 => None,
-            (_, m) => m,
+        let Some(want) = want.filter(|_| self.awake) else {
+            (self.modifier_hand, self.modified) = (None, false);
+            return scene.clone();
         };
-        self.modified = self.modifier_seen.is_some_and(|(since, _)| now - since >= 0.3);
-        s
+        let is = |h: &Hand| h.pose == want || want == Pose::Fist && h.pose == Pose::None && h.nearly_fist();
+        let away = |h: &Hand, at: Point| dist(h.center(), at) / h.scale;
+        let hands: Vec<&Hand> = [&scene.hand, &scene.other].into_iter().flatten().collect();
+
+        if !self.modified {
+            // Counts from when the shape first showed, even before the other hand came up.
+            let before = self.modifier_hand.as_ref().filter(|m| now - m.seen <= 0.2);
+            let found = hands.iter().copied().filter(|h| is(h)).min_by(|a, b| {
+                let far = |h: &Hand| before.map_or(0.0, |m| away(h, m.at));
+                far(a).total_cmp(&far(b))
+            });
+            match found {
+                Some(h) => {
+                    let since = before.filter(|m| away(h, m.at) < 1.0).map_or(now, |m| m.since);
+                    self.modifier_hand = Some(ModifierHand { at: h.center(), since, seen: now, changed: None, main: None });
+                    if hands.len() < 2 || self.pinch.is_some() || now - since < MODIFIER_HOLD { return scene.clone() }
+                    self.modified = true;
+                    // What was followed until now may have been this very hand.
+                    if scene.hand.as_ref().is_some_and(|m| m.center() == h.center()) { self.t = Track::default() }
+                }
+                None => {
+                    if before.is_none() { self.modifier_hand = None }
+                    return scene.clone();
+                }
+            }
+        }
+
+        let Some(m) = self.modifier_hand.as_mut() else { return scene.clone() };
+        let cost = |h: &Hand| away(h, m.at) + if is(h) { 0.0 } else { 0.5 };
+        let mut mine = (0..hands.len()).min_by(|&a, &b| cost(hands[a]).total_cmp(&cost(hands[b])));
+        // Only one hand left: is it this one, or the one making the gesture?
+        if let [only] = hands[..] {
+            let main = m.main.map_or(1.5, |at| away(only, at)) + if is(only) { 0.5 } else { 0.0 };
+            if main < cost(only) { mine = None }
+        }
+        let main = (0..hands.len()).find(|&i| Some(i) != mine).map(|i| hands[i].clone());
+        if let Some(h) = &main { m.main = Some(h.center()) }
+        if let Some(h) = mine.map(|i| hands[i]) {
+            (m.at, m.seen) = (h.center(), now);
+            // Unclear shapes don't end it; clearly making another one does. A thumb often sticks out of a fist.
+            let same = is(h) || h.pose == Pose::None || want == Pose::Fist && matches!(h.pose, Pose::Thumb | Pose::ThumbDown | Pose::ThumbLeft);
+            m.changed = (!same).then(|| m.changed.unwrap_or(now));
+        }
+        if now - m.seen > MODIFIER_LOST || m.changed.is_some_and(|t| now - t >= MODIFIER_CHANGED) {
+            (self.modifier_hand, self.modified) = (None, false);
+            return scene.clone();
+        }
+        let mut rest = scene.clone();
+        (rest.hand, rest.other) = (main, None);
+        rest
     }
 
     // ---- held poses ----
@@ -603,7 +657,7 @@ impl Recognizer {
             if !matches!(pose, Pose::Palm | Pose::Fist | Pose::None) { self.palm_ready = None }
             if !pose.is_open() && pose != Pose::None { self.t.after_swipe = false }
             (self.t.pose, self.t.since, self.t.seen, self.t.fired, self.t.hinted) = (Some(pose), now, now, discarded, false);
-            self.t.chin_fist = None;
+            (self.t.chin_fist, self.t.still_at) = (None, None);
         }
     }
 
@@ -624,8 +678,11 @@ impl Recognizer {
                 _ => return None,
             }
         } else if !self.awake {
-            // Check stillness every frame: it needs the recent positions, not just this one.
-            if self.controls.turn_on.is_none() && hand.pose.is_open() && self.is_still(hand) && held >= tm.wake_hold {
+            if self.controls.turn_on.is_some() || !hand.pose.is_open() { return None }
+            // Strict, so a hand passing by or wiping your eye doesn't count: the whole hold has to be
+            // straight up, flat to the camera and in one place.
+            if !hand.raised_straight() { self.t.still_at = None; return None }
+            if now - self.still_since(hand, now, false) >= self.timing.wake_hold {
                 self.awake = true;
                 self.palm_ready = None;
                 Event::Wake
@@ -656,12 +713,7 @@ impl Recognizer {
                         return None;
                     }
                     // Counted from when the hand stopped, not from when the shape first showed.
-                    let at = self.steady_center(hand);
-                    let still = match self.t.still_at {
-                        Some((t, a)) if g == Gesture::Chin || dist(a, at) < COUNT_STILL * hand.scale => t,
-                        _ => { self.t.still_at = Some((now, at)); now }
-                    };
-                    let held = now - still.max(self.t.since);
+                    let held = now - self.still_since(hand, now, g == Gesture::Chin);
                     if held < self.hold_of(g) { return None }
                     Event::Do(g)
                 }
@@ -676,7 +728,7 @@ impl Recognizer {
         if self.t.trail.back().is_some_and(|s| s.t == now) { return }
         let at = self.steady_center(hand);
         // Curved and tilted hands sweep too; a pinch or fist is the hand coming back.
-        let sweeps = !matches!(hand.pose, Pose::Pinch | Pose::Bunch | Pose::Fist | Pose::Thumb | Pose::ThumbDown | Pose::Chin);
+        let sweeps = !matches!(hand.pose, Pose::Pinch | Pose::Bunch | Pose::Fist | Pose::Thumb | Pose::ThumbDown | Pose::ThumbLeft | Pose::Chin);
         self.t.trail.push_back(Mark { t: now, at, sweeps, open: hand.pose.is_open(), level: hand.level() });
         while self.t.trail.front().is_some_and(|s| now - s.t > self.motion.swipe_window) { self.t.trail.pop_front(); }
     }
@@ -685,6 +737,16 @@ impl Recognizer {
     fn steady_center(&self, hand: &Hand) -> Point {
         let (c, sway) = (hand.center(), if self.controls.steady_walk { self.gait.sway() } else { (0.0, 0.0) });
         (c.0 - sway.0, c.1 - sway.1)
+    }
+
+    /// When this showing of the pose came to rest in one place. `anywhere` ignores where it is.
+    fn still_since(&mut self, hand: &Hand, now: f64, anywhere: bool) -> f64 {
+        let at = self.steady_center(hand);
+        let still = match self.t.still_at {
+            Some((t, a)) if anywhere || dist(a, at) < COUNT_STILL * hand.scale => t,
+            _ => { self.t.still_at = Some((now, at)); now }
+        };
+        still.max(self.t.since)
     }
 
     fn is_still(&self, hand: &Hand) -> bool {
@@ -917,7 +979,8 @@ impl Recognizer {
         if ly.abs() > self.t.peak.1.abs() { self.t.peak.1 = ly }
         let peak = if rested { Some(std::mem::take(&mut self.t.peak)).filter(|_| !std::mem::take(&mut self.t.swiped)) } else { None };
         if rested { self.t.rested_at = now }
-        let need = |g: Gesture| self.tweak(g).distance.unwrap_or(self.motion.swipe_need(g));
+        let room = if self.modified { MODIFIED_SWIPE } else { 1.0 };
+        let need = |g: Gesture| room * self.tweak(g).distance.unwrap_or(self.motion.swipe_need(g));
         let ready = |g: Gesture| !self.standard_off(g) && !self.is_blocked(g, now);
         if let Some((px, py)) = peak {
             let short = |v: f32, g: Gesture| v.abs() >= 0.55 * need(g) && v.abs() < need(g) && ready(g);
@@ -944,29 +1007,7 @@ impl Recognizer {
     }
 
     fn scroll(&mut self, hand: &Hand, now: f64) -> Option<Event> {
-        let style = self.controls.scroll_with;
-        let pose = match style {
-            ScrollWith::Off => None,
-            ScrollWith::Point | ScrollWith::OneFinger => Some(Pose::One),
-            ScrollWith::TwoFingers => Some(Pose::Two),
-            ScrollWith::Fingertips => Some(Pose::Bunch),
-        };
-        if style == ScrollWith::Point { return self.point_scroll(hand, now) }
-        if pose.is_none() || self.t.pose != pose { (self.t.scroll_anchor, self.t.scroller) = (None, None); return None }
-        // A frame that looks like something else is skipped, not the end of it.
-        if Some(hand.pose) != pose { return None }
-        match style {
-            ScrollWith::TwoFingers => self.drag_scroll(hand, now),
-            _ => {
-                // Like a joystick: hold your hand above where you started to scroll up.
-                if now - self.t.since < self.timing.scroll_hold { return None }
-                let y = hand.center().1;
-                let offset = (*self.t.scroll_anchor.get_or_insert(y) - y) / hand.scale;
-                let past = offset.abs() - self.motion.scroll_deadzone;
-                if past <= 0.0 { return None }
-                Some(Event::Scroll(past * offset.signum()))
-            }
-        }
+        if self.controls.scroll_with == ScrollWith::Point { self.point_scroll(hand, now) } else { None }
     }
 
     /// Point at the screen to hold still; lean the finger up or down to scroll that way, faster the
@@ -982,23 +1023,5 @@ impl Recognizer {
         let p = self.t.point?;
         if now - p.since < self.timing.scroll_hold || now - p.seen > 0.0 { return None }
         point_speed(p.lean).map(Event::Scroll)
-    }
-
-    /// The page follows the hand, as on a trackpad: moving it up scrolls down.
-    fn drag_scroll(&mut self, hand: &Hand, now: f64) -> Option<Event> {
-        let (sway, c) = (self.gait.sway(), &self.controls);
-        let s = self.t.scroller.get_or_insert_with(|| {
-            let steady = Steadier::new(hand, sway, now, c.steady_walk, c.steadiness);
-            Scroller { start: steady.at(), steady, moving: false }
-        });
-        let before = s.steady.at();
-        let after = s.steady.next(hand, sway, now);
-        if !s.moving {
-            if dist(s.start, after) < SCROLL_START { return None }
-            s.moving = true;
-            return None;
-        }
-        let dy = after.1 - before.1;
-        (dy.abs() > 1e-4).then_some(Event::ScrollBy(dy))
     }
 }

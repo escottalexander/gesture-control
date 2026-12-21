@@ -4,9 +4,10 @@ use gesture_core::config::{Config, Gesture};
 use gesture_core::custom::{Custom, Kind, Parts, Recorder};
 use gesture_core::controller::{Controller, Effect, Reply, State, View};
 use gesture_core::poses::Scene;
+use gesture_core::practice::Practice;
 use gesture_core::recognizer::Event;
-use gesture_mac::actions;
-use gesture_mac::camera::{self, Source, Tracker, Update};
+use gesture_platform::actions;
+use gesture_platform::camera::{self, Source, Tracker, Update};
 use gpui::{Context, EventEmitter};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -16,6 +17,11 @@ pub struct Changed;
 impl EventEmitter<Changed> for Engine {}
 
 enum Message { Hand(Result<Update, String>), Access(bool), Reply(Reply) }
+
+/// Work for the engine from another thread, such as an agent's request.
+pub type Job = Box<dyn FnOnce(&mut Engine, &mut Context<Engine>) + Send>;
+/// Recent gestures, for agents watching what happens: a running number, when, what, and the app in front.
+pub struct Logged { pub n: u64, pub t: f64, pub event: Event, pub app: String }
 
 pub enum Mode {
     Normal,
@@ -47,13 +53,21 @@ pub struct Engine {
     /// Goes up each time the camera restarts, so late frames from the old one are ignored.
     generation: u32,
     to_ui: Sender<(u32, Message)>,
-    to_worker: std::sync::mpsc::Sender<(Effect, String, gesture_core::config::Dictation)>,
+    to_worker: std::sync::mpsc::Sender<(Effect, gesture_core::config::Dictation)>,
     front: String,
     replay: Option<PathBuf>,
     /// Samples being saved for study.
     capture: Option<Capture>,
     /// Where the last samples went.
     pub last_capture: Option<PathBuf>,
+    pub log: std::collections::VecDeque<Logged>,
+    logged: u64,
+    /// Seconds since the app started, as of the latest frame.
+    pub now: f64,
+    /// The tutorial's practice area. While there is one, what gestures do happens there and not on the Mac.
+    pub practice: Option<Practice>,
+    /// The first time the app opens: it explains the camera and key access before asking.
+    pub welcome: bool,
 }
 
 /// A gesture just recorded, being looked over before it's kept.
@@ -71,37 +85,47 @@ pub struct Draft {
 }
 
 /// What the camera sees, being written to a file.
-pub struct Capture { file: std::io::BufWriter<std::fs::File>, path: PathBuf, began: f64, pub left: f64 }
+pub struct Capture { file: std::io::BufWriter<std::fs::File>, path: PathBuf, began: f64, seconds: f64, pub left: f64 }
 /// How long samples are recorded for.
 pub const CAPTURE_SECONDS: f64 = 30.0;
 
-fn support_dir() -> PathBuf {
+pub fn support_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("GESTURE_CONTROL_HOME") { return d.into() }
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support/Gesture Control")
+    actions::data_dir()
 }
 pub fn config_path() -> PathBuf { support_dir().join("config.toml") }
 
 /// Inside the app bundle, or next to the program when run during development.
 fn resources() -> PathBuf {
     if let Some(d) = std::env::var_os("GESTURE_CONTROL_RESOURCES") { return d.into() }
-    let exe = std::env::current_exe().unwrap_or_default();
-    exe.parent().and_then(|p| p.parent()).map(|p| p.join("Resources")).unwrap_or_default()
+    actions::resources_dir()
 }
 
 impl Engine {
     pub fn new(replay: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let (to_ui, from_threads) = async_channel::unbounded();
-        let (to_worker, jobs) = std::sync::mpsc::channel::<(Effect, String, gesture_core::config::Dictation)>();
+        let (to_worker, jobs) = std::sync::mpsc::channel::<(Effect, gesture_core::config::Dictation)>();
         let replies = to_ui.clone();
-        std::thread::spawn(move || for (effect, hex, dictation) in jobs {
-            if let Some(r) = actions::perform_slow(effect, &hex, &dictation) { let _ = replies.send_blocking((0, Message::Reply(r))); }
+        std::thread::spawn(move || for (effect, dictation) in jobs {
+            if let Some(r) = actions::perform_slow(effect, &dictation) { let _ = replies.send_blocking((0, Message::Reply(r))); }
         });
+        // Apps' names, so actions read "open Safari" rather than a bundle id.
+        std::thread::spawn(|| gesture_core::config::remember_app_names(
+            gesture_platform::apps::installed_apps().into_iter().map(|a| (a.bundle_id, a.name))));
         cx.spawn(async move |this, cx| {
             while let Ok((generation, message)) = from_threads.recv().await {
                 if this.update(cx, |me, cx| me.receive(generation, message, cx)).is_err() { break }
             }
         }).detach();
+        let (to_engine, jobs) = async_channel::unbounded::<Job>();
+        cx.spawn(async move |this, cx| {
+            while let Ok(job) = jobs.recv().await {
+                if this.update(cx, |me, cx| job(me, cx)).is_err() { break }
+            }
+        }).detach();
+        crate::mcp::serve(to_engine);
 
+        let welcome = !config_path().exists() && replay.is_none();
         let (config, config_error) = match Config::load(&config_path()) {
             Ok(c) => (c, None),
             Err(e) => (Config::default(), Some(e)),
@@ -110,8 +134,9 @@ impl Engine {
             ctl: Controller::new(config), scene: Scene::default(), mode: Mode::Normal, camera: CameraState::Off, config_error,
             save_error: None, last: None, draft: None, recent: Default::default(), last_failure: None, start: Instant::now(), tracker: None,
             generation: 0, to_ui, to_worker, front: String::new(), replay, capture: None, last_capture: None,
+            log: Default::default(), logged: 0, now: 0.0, practice: None, welcome,
         };
-        me.start_camera(cx);
+        if !welcome { me.start_camera(cx) }
         me
     }
 
@@ -136,7 +161,7 @@ impl Engine {
         self.generation += 1;
         (self.tracker, self.scene, self.camera) = (None, Scene::default(), CameraState::Off);
         let effects = self.ctl.release_all(); // nothing could stop a recording or a drag without a camera
-        self.carry_out(effects);
+        self.perform(effects);
         if matches!(self.mode, Mode::Create(_)) { self.mode = Mode::Normal }
         self.ctl.rec.awake = false;
         cx.emit(Changed);
@@ -148,7 +173,7 @@ impl Engine {
         match message {
             Message::Reply(r) => {
                 let effects = self.ctl.on_reply(r);
-                self.carry_out(effects);
+                self.perform(effects);
             }
             _ if generation != self.generation => return,
             Message::Access(true) => self.track(),
@@ -162,6 +187,7 @@ impl Engine {
                 self.watch_front_app();
                 self.scene = update.scene;
                 let now = update.at.saturating_duration_since(self.start).as_secs_f64();
+                self.now = now;
                 self.recent.push_back(gesture_core::custom::Snap { t: now, scene: self.scene.clone() });
                 while self.recent.front().is_some_and(|s| now - s.t > 4.0) { self.recent.pop_front(); }
                 self.test_draft(now, cx);
@@ -199,27 +225,64 @@ impl Engine {
             }
             return;
         }
+        // Before anything this frame, so the moment practice is finished is noticed straight away.
+        let was = self.practice.as_ref().is_some_and(|p| p.finished);
         for event in self.ctl.rec.update(&self.scene, now) {
-            let small = matches!(event, Event::Move(..) | Event::Look(_) | Event::Scroll(_) | Event::ScrollBy(_));
+            let small = matches!(event, Event::Move(..) | Event::Look(_) | Event::Scroll(_));
             if !matches!(event, Event::Move(..) | Event::Look(_) | Event::End(_)) { self.last = Some((event, Instant::now())) }
             if self.replay.is_some() && !small { eprintln!("replay {now:.1}s: {event:?} in {}", self.front) }
-            if matches!(self.mode, Mode::Normal) {
+            if !small && !matches!(event, Event::Move(..) | Event::Look(_)) {
+                self.logged += 1;
+                self.log.push_back(Logged { n: self.logged, t: now, event, app: self.front.clone() });
+                if self.log.len() > 300 { self.log.pop_front(); }
+            }
+            if event == Event::Release && let Some(p) = self.practice.as_mut() { p.let_go() }
+            if self.acting() {
                 let effects = self.ctl.on_event(event, now);
-                self.carry_out(effects);
+                self.perform(effects);
             }
             if !small { cx.emit(Changed) }
         }
-        if matches!(self.mode, Mode::Normal) {
+        if self.acting() {
             let effects = self.ctl.tick(now);
-            self.carry_out(effects);
+            self.perform(effects);
+        }
+        if let Some(r) = self.practice.as_mut().and_then(|p| p.tick(now)) {
+            let effects = self.ctl.on_reply(r);
+            self.perform(effects);
+        }
+        if !was && self.practice.as_ref().is_some_and(|p| p.finished) { cx.emit(Changed) }
+    }
+
+    /// Whether gestures do things: normally, or in the tutorial's practice area.
+    fn acting(&self) -> bool { matches!(self.mode, Mode::Normal) || self.practice.is_some() && matches!(self.mode, Mode::TryOut(_)) }
+
+    /// Does what the controller asked, in the practice area if there is one. Sounds still play.
+    fn perform(&mut self, effects: Vec<Effect>) {
+        if self.practice.is_none() { return self.carry_out(effects) }
+        for effect in effects {
+            if matches!(effect, Effect::Sound(_)) { self.carry_out(vec![effect]); continue }
+            let now = self.now;
+            if let Some(r) = self.practice.as_mut().and_then(|p| p.apply(effect, now)) {
+                let more = self.ctl.on_reply(r);
+                self.perform(more);
+            }
         }
     }
 
-    fn carry_out(&mut self, effects: Vec<Effect>) {
+    /// For the tutorial: a fresh practice area, or none.
+    pub fn set_practice(&mut self, practice: Option<Practice>, cx: &mut Context<Self>) {
+        let effects = self.ctl.release_all();
+        self.perform(effects);
+        self.practice = practice;
+        cx.notify();
+    }
+
+    pub fn carry_out(&mut self, effects: Vec<Effect>) {
         for effect in effects {
             match actions::perform_now(effect) {
                 Ok(None) => {}
-                Ok(Some(slow)) => { let _ = self.to_worker.send((slow, self.ctl.config.hex_path.clone(), self.ctl.config.dictation.clone())); }
+                Ok(Some(slow)) => { let _ = self.to_worker.send((slow, self.ctl.config.dictation.clone())); }
                 Err(e) => {
                     // Moving the cursor or scrolling would otherwise fail many times a second.
                     if self.last_failure.is_some_and(|t| t.elapsed().as_secs() < 4) { break }
@@ -235,8 +298,9 @@ impl Engine {
     // ---- modes ----
     pub fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         let effects = self.ctl.release_all();
-        self.carry_out(effects);
+        self.perform(effects);
         let keep = matches!(mode, Mode::TryOut(_));
+        if !keep { self.practice = None }
         (self.ctl.rec.awake, self.ctl.rec.keep_awake) = (keep, keep);
         self.mode = mode;
         self.last = None;
@@ -298,15 +362,15 @@ impl Engine {
         cx.notify();
     }
     pub fn capturing(&self) -> Option<f64> { self.capture.as_ref().map(|c| c.left) }
-    /// Saves what the camera sees, points only, for the next 30 seconds.
-    pub fn start_capture(&mut self, label: &str, cx: &mut Context<Self>) {
+    /// Saves what the camera sees, points only, for the next few seconds.
+    pub fn start_capture(&mut self, label: &str, seconds: f64, cx: &mut Context<Self>) {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let safe: String = label.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '-' }).collect();
         let path = support_dir().join("samples").join(format!("{safe}-{stamp}.jsonl"));
         let file = std::fs::create_dir_all(path.parent().unwrap_or(&path)).and_then(|_| std::fs::File::create(&path));
         match file {
             Ok(f) => {
-                self.capture = Some(Capture { file: std::io::BufWriter::new(f), path, began: -1.0, left: CAPTURE_SECONDS });
+                self.capture = Some(Capture { file: std::io::BufWriter::new(f), path, began: -1.0, seconds, left: seconds });
                 actions::play(gesture_core::controller::Sound::Wake);
             }
             Err(e) => self.save_error = Some(format!("Couldn't save samples: {e}")),
@@ -327,12 +391,18 @@ impl Engine {
         if c.began < 0.0 { c.began = now }
         let line = gesture_core::capture::Frame::of(now - c.began, &self.scene).line();
         let failed = writeln!(c.file, "{line}").is_err();
-        let left = CAPTURE_SECONDS - (now - c.began);
+        let left = c.seconds - (now - c.began);
         if (left.ceil() - c.left.ceil()).abs() >= 1.0 { cx.emit(Changed) }
         c.left = left;
         if failed || left <= 0.0 { self.stop_capture(cx) }
     }
     // ---- settings ----
+    /// After the welcome: saves the settings, so it isn't shown again, and turns on the camera.
+    pub fn begin(&mut self, cx: &mut Context<Self>) {
+        self.welcome = false;
+        self.edit(cx, |_| {});
+        self.start_camera(cx);
+    }
     pub fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Config)) {
         if self.config_error.is_some() { return } // never write over a file we couldn't read
         let mut config = self.ctl.config.clone();
@@ -367,9 +437,9 @@ impl Engine {
 
     pub fn shutdown(&mut self) {
         self.tracker = None;
-        // Wait for this one: otherwise Hex would keep recording after the app is gone.
+        // Wait for this one: otherwise dictation would keep recording after the app is gone.
         for effect in self.ctl.release_all() {
-            if let Ok(Some(slow)) = actions::perform_now(effect) { actions::perform_slow(slow, &self.ctl.config.hex_path, &self.ctl.config.dictation); }
+            if let Ok(Some(slow)) = actions::perform_now(effect) { actions::perform_slow(slow, &self.ctl.config.dictation); }
         }
     }
 }
