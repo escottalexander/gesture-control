@@ -7,8 +7,8 @@ const APP: &str = "com.example.app";
 
 /// A drawn upright hand. `fingers` lists the raised ones: t, i, m, r, p.
 #[derive(Clone, Copy)]
-struct H { fingers: &'static str, x: f32, y: f32, size: f32, pinch: bool, thumb: bool, /** upside down */ down: bool, /** pinky tip on the pinch */ touch: bool, /** middle tip on the pinch */ middle: bool, /** every fingertip on the thumb */ bunch: bool, /** palm to the floor, fingers towards the camera */ level: bool, /** index pointing at the camera, leaning this far (down positive), the rest curled */ point: Option<f32>, /** thumb pointing to your left */ left: bool, /** little finger drifting partly out of a curl */ loose: bool }
-const PALM: H = H { fingers: "timrp", x: 0.5, y: 0.6, size: 0.2, pinch: false, thumb: false, down: false, touch: false, middle: false, bunch: false, level: false, point: None, left: false, loose: false };
+struct H { fingers: &'static str, x: f32, y: f32, size: f32, pinch: bool, thumb: bool, /** upside down */ down: bool, /** pinky tip on the pinch */ touch: bool, /** middle tip on the pinch */ middle: bool, /** every fingertip on the thumb */ bunch: bool, /** palm to the floor, fingers towards the camera */ level: bool, /** index pointing at the camera, leaning this far (down positive), the rest curled */ point: Option<f32>, /** thumb pointing to your left */ left: bool, /** little finger drifting partly out of a curl */ loose: bool, /** a pinch held with the fingers arched over */ arch: bool }
+const PALM: H = H { fingers: "timrp", x: 0.5, y: 0.6, size: 0.2, pinch: false, thumb: false, down: false, touch: false, middle: false, bunch: false, level: false, point: None, left: false, loose: false, arch: false };
 const LEVEL: H = H { level: true, ..PALM };
 fn level_at(x: f32, y: f32) -> H { H { x, y, ..LEVEL } }
 const BUNCH: H = H { fingers: "", bunch: true, ..PALM };
@@ -35,6 +35,12 @@ impl H {
             p[3] = (-0.6, -0.4); p[4] = (-0.65, -0.68);
             if self.touch { p[19] = (-0.3, -0.6); p[20] = (-0.6, -0.72) }
             if self.middle { p[11] = (-0.4, -0.8); p[12] = (-0.62, -0.7) }
+        }
+        if self.pinch && self.arch {
+            // Arched over, the pinch comes in towards the wrist and the other fingers bend.
+            (p[6], p[7], p[8]) = ((-0.45, -0.6), (-0.6, -0.5), (-0.58, -0.3));
+            (p[3], p[4]) = ((-0.55, -0.1), (-0.6, -0.28));
+            for n in 1..4 { for (k, dy) in [-0.5, -0.85, -0.95, -0.9].into_iter().enumerate() { p[5 + 4 * n + k].1 = dy } }
         }
         if self.bunch {
             let tips = [(-0.2, -1.05), (-0.12, -1.1), (-0.05, -1.08), (0.02, -1.02)];
@@ -551,6 +557,24 @@ fn second_pinch_drags_or_zooms() {
     assert_eq!(p.main_events(), [Event::DragStart, Event::DragEnd, Event::Release]);
     assert!(p.log.iter().any(|e| matches!(e, Effect::MoveCursor { dragging: true, .. })));
     assert_eq!(p.log.iter().filter(|e| matches!(e, Effect::MouseDown | Effect::MouseUp)).count(), 2);
+}
+
+#[test]
+fn an_arched_pinch_keeps_hold_of_the_cursor() {
+    // Holding the cursor a while, the fingers arch over. It's still the same pinch.
+    let pinch = |x: f32, arch: bool| H { x, arch, ..PINCH };
+    let mut p = Player::awake();
+    p.hold(0.4, pinch(0.3, false));
+    for k in 0..15 { p.step(Some(pinch(0.3 + 0.004 * k as f32, false))) }
+    let before = p.log.len();
+    for k in 0..45 { p.step(Some(pinch(0.36 + 0.004 * k as f32, true))) }
+    let moves = p.log[before..].iter().filter(|e| matches!(e, Effect::MoveCursor { .. })).count();
+    assert!(moves > 30, "moved {moves} times: {:?}", p.main_events());
+    assert!(!p.main_events().contains(&Event::Release), "{:?}", p.main_events());
+    // A fist is still a fist, and starting from one doesn't grab the cursor.
+    let mut q = Player::awake();
+    q.hold(1.0, FIST);
+    assert!(!q.main_events().contains(&Event::Grab), "{:?}", q.main_events());
 }
 
 #[test]

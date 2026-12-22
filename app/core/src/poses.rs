@@ -131,8 +131,13 @@ fn classify(p: &[Point; 21], scale: f32, before: Pose) -> Pose {
         return Pose::Bunch;
     }
     // In a fist the thumb also sits near the index tip, but that tip is tucked in by the palm.
+    // Held a while, the fingers arch over and the pinch comes in nearer the wrist: still a pinch,
+    // unless the other fingers have curled right up into a fist.
     let gap = dist(p[THUMB_TIP], p[INDEX_TIP]) / scale;
-    if gap < (if before == Pose::Pinch { 0.42 } else { 0.27 }) && reach(INDEX_TIP) / scale > 1.1 {
+    let out = reach(INDEX_TIP) / scale;
+    let fisted = curled[1..].iter().all(|&c| c);
+    let held = before == Pose::Pinch && out > 0.75 && !fisted;
+    if gap < (if before == Pose::Pinch { 0.42 } else { 0.27 }) && (out > 1.1 || held) {
         return Pose::Pinch;
     }
     if curled.iter().all(|&c| c) {
