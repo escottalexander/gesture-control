@@ -53,18 +53,55 @@ pub struct Hand {
     pub aspect: f32,
 }
 
+/// Where one hand shape ends and another begins. Lengths are in hand sizes; the chin's is in face heights.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Limits {
+    /// Thumb and index tips this close are a pinch.
+    pub pinch: f32,
+    /// A fingertip this near the chin is on it.
+    pub chin: f32,
+    /// How far the thumb sticks out of the fist.
+    pub thumb_up: f32, pub thumb_down: f32, pub thumb_left: f32,
+}
+impl Default for Limits { fn default() -> Self { Limits { pinch: 0.27, chin: 0.25, thumb_up: 0.35, thumb_down: 0.3, thumb_left: 0.35 } } }
+
 pub fn dist(a: Point, b: Point) -> f32 { (a.0 - b.0).hypot(a.1 - b.1) }
 
 impl Hand {
     /// `landmarks` are normalized 0..1 and come from an unmirrored camera image.
     /// `before` is this hand's pose a moment ago, so a pose holds on a little more loosely once showing.
-    pub fn new(landmarks: &[Point; 21], aspect: f32, before: Pose) -> Hand {
+    pub fn new(landmarks: &[Point; 21], aspect: f32, before: Pose) -> Hand { Hand::with(landmarks, aspect, before, &Limits::default()) }
+    pub fn with(landmarks: &[Point; 21], aspect: f32, before: Pose, limits: &Limits) -> Hand {
         let pts = landmarks.map(|(x, y)| ((1.0 - x) * aspect, y));
         // The larger of palm length and stretched palm width, so tilting the hand matters less.
         let scale = dist(pts[WRIST], pts[MIDDLE_MCP])
             .max(1.3 * dist(pts[INDEX_MCP], pts[PINKY_MCP]))
             .max(1e-6);
-        Hand { pose: classify(&pts, scale, before), pts, scale, aspect }
+        Hand { pose: classify(&pts, scale, before, limits), pts, scale, aspect }
+    }
+    /// The same hand by other limits.
+    pub fn again(&self, limits: &Limits, before: Pose) -> Hand { Hand { pose: classify(&self.pts, self.scale, before, limits), ..self.clone() } }
+    /// Between the tips of thumb and index finger, in hand sizes.
+    pub fn pinch_gap(&self) -> f32 { dist(self.pts[THUMB_TIP], self.pts[INDEX_TIP]) / self.scale }
+    /// Only the index finger out, seen from any side.
+    pub fn pointing_out(&self) -> bool {
+        let reach = |i: usize| dist(self.pts[i], self.pts[WRIST]);
+        reach(INDEX_TIP) > 1.12 * [12, 16, 20].into_iter().map(reach).fold(0.0, f32::max) && reach(INDEX_TIP) > reach(INDEX_MCP)
+    }
+    /// How far the thumb sticks out of a fist the way this gesture has it, in hand sizes. `None` if it isn't a fist.
+    pub fn thumb_out(&self, g: crate::config::Gesture) -> Option<f32> {
+        use crate::config::Gesture as G;
+        let p = &self.pts;
+        let reach = |i: usize| dist(p[i], p[WRIST]);
+        if !FINGERS.iter().all(|&(pip, tip)| reach(tip) < reach(pip)) { return None }
+        let of = |f: fn(f32, f32) -> f32, from: f32, x: bool| [5, 9, 13, 17].iter().map(|&i| if x { p[i].0 } else { p[i].1 }).fold(from, f);
+        Some(match g {
+            G::ThumbsUp => of(f32::min, f32::MAX, false) - p[THUMB_TIP].1,
+            G::ThumbsDown => p[THUMB_TIP].1 - of(f32::max, f32::MIN, false).max(p[WRIST].1),
+            G::ThumbLeft => of(f32::min, f32::MAX, true) - p[THUMB_TIP].0,
+            _ => return None,
+        } / self.scale)
     }
 
     /// Palm base points barely move when the fingers bend, unlike the fingertips.
@@ -125,7 +162,7 @@ impl Hand {
     }
 }
 
-fn classify(p: &[Point; 21], scale: f32, before: Pose) -> Pose {
+fn classify(p: &[Point; 21], scale: f32, before: Pose, limits: &Limits) -> Pose {
     let wrist = p[WRIST];
     let reach = |i: usize| dist(p[i], wrist);
     let extended = FINGERS.map(|(pip, tip)| reach(tip) > 1.12 * reach(pip));
@@ -146,18 +183,18 @@ fn classify(p: &[Point; 21], scale: f32, before: Pose) -> Pose {
     let out = reach(INDEX_TIP) / scale;
     let fisted = curled[1..].iter().all(|&c| c);
     let held = before == Pose::Pinch && out > 0.75 && !fisted;
-    if gap < (if before == Pose::Pinch { 0.42 } else { 0.27 }) && (out > 1.1 || held) {
+    if gap < (if before == Pose::Pinch { limits.pinch + 0.15 } else { limits.pinch }) && (out > 1.1 || held) {
         return Pose::Pinch;
     }
     if curled.iter().all(|&c| c) {
         let knuckles = [5, 9, 13, 17].iter().map(|&i| p[i].1).fold(f32::MAX, f32::min);
         let lowest = [5, 9, 13, 17].iter().map(|&i| p[i].1).fold(f32::MIN, f32::max);
-        if (p[THUMB_TIP].1 - lowest.max(wrist.1)) / scale > 0.3 && p[THUMB_TIP].1 > p[THUMB_IP].1 { return Pose::ThumbDown }
+        if (p[THUMB_TIP].1 - lowest.max(wrist.1)) / scale > limits.thumb_down && p[THUMB_TIP].1 > p[THUMB_IP].1 { return Pose::ThumbDown }
         // Pointing left, level: well past the knuckles that way, and more across than up or down.
         let left = [5, 9, 13, 17].iter().map(|&i| p[i].0).fold(f32::MAX, f32::min);
         let (dx, dy) = (p[THUMB_TIP].0 - p[THUMB_IP].0, p[THUMB_TIP].1 - p[THUMB_IP].1);
-        if (left - p[THUMB_TIP].0) / scale > 0.35 && dx < 0.0 && dy.abs() < 0.7 * dx.abs() { return Pose::ThumbLeft }
-        let raised = (knuckles - p[THUMB_TIP].1) / scale > 0.35;
+        if (left - p[THUMB_TIP].0) / scale > limits.thumb_left && dx < 0.0 && dy.abs() < 0.7 * dx.abs() { return Pose::ThumbLeft }
+        let raised = (knuckles - p[THUMB_TIP].1) / scale > limits.thumb_up;
         return if raised && p[THUMB_TIP].1 < p[THUMB_IP].1 { Pose::Thumb } else { Pose::Fist };
     }
     if p[MIDDLE_MCP].1 >= wrist.1 {
@@ -254,6 +291,8 @@ pub struct Scene {
     pub hand: Option<Hand>,
     pub other: Option<Hand>,
     pub face: Option<Face>,
+    /// How this person's hand shapes are told apart.
+    pub limits: Limits,
     hand_gone: u8,
     face_gone: u8,
 }
@@ -267,16 +306,16 @@ impl Scene {
     pub fn next(&self, hands: &[[Point; 21]], face: Option<Face>, aspect: f32) -> Scene {
         let mut found: Vec<Hand> = vec![];
         for l in hands {
-            let mut h = Hand::new(l, aspect, Pose::None);
+            let mut h = Hand::with(l, aspect, Pose::None, &self.limits);
             let before = [&self.hand, &self.other].into_iter().flatten().min_by(|a, b|
                 dist(a.center(), h.center()).total_cmp(&dist(b.center(), h.center())));
             if let Some(b) = before.filter(|b| matches!(b.pose, Pose::Pinch | Pose::Bunch) && dist(b.center(), h.center()) < 1.5 * h.scale) {
-                h = Hand::new(l, aspect, b.pose);
+                h = Hand::with(l, aspect, b.pose, &self.limits);
             }
             // MediaPipe sometimes reports one hand twice.
             if !found.iter().any(|f| dist(f.center(), h.center()) < 0.5 * f.scale) { found.push(h) }
         }
-        let mut s = Scene::default();
+        let mut s = Scene { limits: self.limits, ..Scene::default() };
         match face {
             Some(f) => s.face = Some(f),
             None if self.face_gone < FACE_PATIENCE => (s.face, s.face_gone) = (self.face.clone(), self.face_gone + 1),
@@ -286,7 +325,7 @@ impl Scene {
             for h in &mut found {
                 let was = [&self.hand, &self.other].into_iter().flatten()
                     .any(|b| b.pose == Pose::Chin && dist(b.center(), h.center()) < 1.5 * h.scale);
-                if points_at_chin(h, f, was) { h.pose = Pose::Chin }
+                if points_at_chin(h, f, was, &self.limits) { h.pose = Pose::Chin }
             }
         }
 
@@ -325,10 +364,7 @@ impl Scene {
 }
 
 /// The finger is often foreshortened here, so this is looser than the one-finger pose.
-fn points_at_chin(h: &Hand, f: &Face, was: bool) -> bool {
+fn points_at_chin(h: &Hand, f: &Face, was: bool, limits: &Limits) -> bool {
     if !matches!(h.pose, Pose::One | Pose::None | Pose::Chin) { return false }
-    let reach = |i: usize| dist(h.pts[i], h.pts[WRIST]);
-    let longest = [12, 16, 20].into_iter().map(reach).fold(0.0, f32::max);
-    reach(INDEX_TIP) > 1.12 * longest && reach(INDEX_TIP) > reach(INDEX_MCP)
-        && dist(h.pts[INDEX_TIP], f.chin()) < (if was { 0.4 } else { 0.25 }) * f.height
+    h.pointing_out() && dist(h.pts[INDEX_TIP], f.chin()) < (if was { limits.chin + 0.15 } else { limits.chin }) * f.height
 }

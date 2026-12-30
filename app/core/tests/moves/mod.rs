@@ -55,7 +55,7 @@ struct Key { t: f32, at: P, size: f32, bend: [[f32; 3]; 4], thumb: h3::Thumb, /*
 pub struct Trial { pub kind: &'static str, pub want: Vec<Gesture>, /** When the first wanted sweep began. */ pub onset: f32, pub frames: Vec<Frame>, pub person: Person }
 
 /// A movement being put together.
-struct Script { p: Person, keys: Vec<Key>, t: f32 }
+struct Script { p: Person, keys: Vec<Key>, t: f32, /** A shape held as it is, turns and all. */ still: Option<Spec> }
 
 const FLAT: [[f32; 3]; 4] = [STRAIGHT; 4];
 const LOOSE: [[f32; 3]; 4] = [[12.0, 16.0, 8.0], [14.0, 18.0, 10.0], [16.0, 20.0, 10.0], [16.0, 20.0, 12.0]];
@@ -64,7 +64,7 @@ const POINTING: [[f32; 3]; 4] = [[8.0, 12.0, 6.0], CURLED, CURLED, CURLED];
 const HALF: [[f32; 3]; 4] = [[10.0, 20.0, 10.0], [30.0, 50.0, 30.0], [55.0, 75.0, 45.0], [65.0, 80.0, 45.0]];
 
 impl Script {
-    fn new(p: Person) -> Script { Script { p, keys: vec![], t: 0.0 } }
+    fn new(p: Person) -> Script { Script { p, keys: vec![], t: 0.0, still: None } }
     fn spec(bend: [[f32; 3]; 4], thumb: h3::Thumb, turn: [f32; 3]) -> Spec { Spec::new(bend, 0.7, thumb).turned([(0, turn[1]), (1, turn[2]), (2, turn[0])]) }
     fn key(&mut self, after: f32, at: P, size: f32, bend: [[f32; 3]; 4], turn: [f32; 3]) -> &mut Self {
         self.t += after;
@@ -94,6 +94,7 @@ impl Script {
             let f = ease(((t - a.t) / (b.t - a.t).max(1e-3)).clamp(0.0, 1.0));
             let mix = |x: f32, y: f32| x + (y - x) * f;
             let spec = Script::spec(std::array::from_fn(|n| std::array::from_fn(|j| mix(a.bend[n][j], b.bend[n][j]))), a.thumb, std::array::from_fn(|n| mix(a.turn[n], b.turn[n])));
+            let spec = self.still.unwrap_or(spec);
             let size = mix(a.size, b.size);
             // Nobody holds perfectly still.
             let at = (mix(a.at.0, b.at.0) + 0.004 * (1.7 * t + sway.0).sin(), mix(a.at.1, b.at.1) + 0.004 * (2.3 * t + sway.1).sin());
@@ -325,4 +326,29 @@ pub fn everyone(seed: u64, each: usize) -> Vec<Trial> {
         for (k, kind) in EVERYDAY.into_iter().enumerate() { let mut d = Dice::new(seed + 1000 * n as u64 + 100 + k as u64); let p = Person::any(&mut d); all.push(everyday(p, kind, &mut d)) }
     }
     all
+}
+
+/// Movements by one person: `each` of every swipe and everyday movement. `d` differs, the person doesn't.
+pub fn by(p: Person, seed: u64, each: usize) -> Vec<Trial> {
+    let mut all = vec![];
+    for n in 0..each {
+        for (k, (kind, g)) in SWIPES.into_iter().enumerate() { all.push(a_swipe(p, kind, g, &mut Dice::new(seed + 1000 * n as u64 + k as u64))) }
+        for (k, kind) in EVERYDAY.into_iter().enumerate() { all.push(everyday(p, kind, &mut Dice::new(seed + 1000 * n as u64 + 100 + k as u64))) }
+    }
+    all
+}
+/// Many different people.
+pub fn people(seed: u64, n: usize) -> Vec<Person> { (0..n).map(|k| Person::any(&mut Dice::new(seed + 7919 * k as u64))).collect() }
+
+/// A held shape: raised, held for `seconds` and lowered.
+pub fn held(p: Person, spec: Spec, at_chin: bool, seconds: f32, d: &mut Dice) -> Vec<Frame> {
+    let mut s = Script::new(p);
+    let size = if at_chin { p.face_size() } else { p.near_size() };
+    let (pts, _) = h3::project(&h3::pose(&spec));
+    let at = if at_chin { let c = p.on_face(0.02, 0.5); (c.0 - p.side() * pts[8].0 * size, c.1 - pts[8].1 * size) } else { (p.head.0 + p.side() * 0.7 * p.face, 0.62) };
+    s.still = Some(spec);
+    s.keys.push(Key { t: 0.0, at, size, bend: spec.fingers, thumb: spec.thumb, turn: [0.0; 3], seen: true });
+    s.t = 0.0;
+    s.hold(seconds);
+    s.frames(d)
 }

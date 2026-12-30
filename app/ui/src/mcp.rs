@@ -257,6 +257,17 @@ fn draft_json(e: &Engine, frames: bool) -> Value {
            "next": "Have the person try it (test_draft), trim or redo a try if needed, then keep_draft or discard_draft."})
 }
 
+fn fit_json(e: &Engine) -> Value {
+    let table = |lines: Vec<(String, String, String)>| lines.into_iter().map(|(what, standard, theirs)| json!({"limit": what, "standard": standard, "theirs": theirs})).collect::<Vec<_>>();
+    let c = &e.ctl.config;
+    let waiting = e.fitted.as_ref().map(|(_, o)| json!({"limits": table(o.lines.clone()),
+        "swipes_counted": {"standard": o.standard.caught, "theirs": o.fitted.caught, "of": o.standard.swipes},
+        "everyday_movements_taken_for_swipes": {"standard": o.standard.fooled, "theirs": o.fitted.fooled, "of": o.standard.everyday}}));
+    json!({"kept": table(gesture_core::fit::describe(c, &c.fit)), "waiting_to_be_kept": waiting,
+           "recording": if let Mode::Fit(f) = &e.mode { Some(json!({"step": f.step() + 1, "of": f.steps().len(), "doing": f.ask().map(|a| a.title()), "problem": f.problem()})) } else { None },
+           "note": "Only these numbers are ever stored. keep_fit saves what's waiting, reset_fit goes back to the standard limits."})
+}
+
 /// Waits while the person records, then describes what came of it.
 fn wait_for_recording(jobs: &Jobs) -> Answer {
     let until = Instant::now() + Duration::from_secs(120);
@@ -319,6 +330,10 @@ fn tools() -> Vec<Value> {
              json!({"name": {"type": "string"}, "parts": {"type": "string", "enum": ["one-hand", "two-hands", "face", "hand-and-face"]},
                     "kind": {"type": "string", "enum": ["hold", "move"], "description": "hold: a shape held still. move: a movement."},
                     "replaces": gesture, "action": action}), &["name", "parts", "kind"]),
+        tool("fit_to_person", "Fits the limits of the basic gestures to the person: they do each swipe three times, a few everyday movements that shouldn't count, then the other gestures, about two minutes in all, following beeps and the floating panel. Use it when gestures are hard to do or ordinary movements set them off. Tell the person first. Returns after at most 4 minutes; nothing changes until keep_fit.", json!({}), &[]),
+        tool("get_fit", "The limits fitted to the person, any waiting to be kept, and how far a recording has got.", json!({}), &[]),
+        tool("keep_fit", "Keeps the limits just fitted.", json!({}), &[]),
+        tool("reset_fit", "Throws away fitted limits, kept or waiting, and goes back to the standard ones.", json!({}), &[]),
         tool("get_draft", "The recorded gesture waiting to be kept: its tries, which frames of each are used, notes about clashes, and with frames=true where the hand was in every frame, for trimming.",
              json!({"frames": {"type": "boolean"}}), &[]),
         tool("redo_try", "Records one try of the waiting gesture again, keeping the others. Tell the person first.", json!({"try": try_n}), &["try"]),
@@ -433,7 +448,8 @@ fn call(name: &str, args: &Value, jobs: &Jobs) -> Answer {
     match name {
         "get_status" => on_main(jobs, |e, _| {
             let view = e.view();
-            let mode = match &e.mode { Mode::Normal => "normal".to_string(), Mode::TryOut(b) => format!("trying out {b}'s gestures"), Mode::Create(r) => format!("recording a gesture: {}", r.prompt()) };
+            let mode = match &e.mode { Mode::Normal => "normal".to_string(), Mode::TryOut(b) => format!("trying out {b}'s gestures"), Mode::Create(r) => format!("recording a gesture: {}", r.prompt()),
+                Mode::Fit(f) => format!("fitting gestures to the person: {}", f.ask().map_or("done".into(), |a| a.title())) };
             json!({"camera": camera(e), "gestures_on": e.ctl.rec.awake, "paused_looking_away": e.ctl.rec.paused, "mode": mode,
                    "front_app": actions::front_app().map(|a| json!({"name": a.name, "bundle_id": a.bundle_id})),
                    "panel": view.map(|v| json!({"title": v.title, "message": v.message})),
@@ -633,7 +649,7 @@ fn call(name: &str, args: &Value, jobs: &Jobs) -> Answer {
             if replaces.is_some() && action.is_some() { return Err("A recorded version of a built-in gesture does what that gesture does, so leave out action".into()) }
             on_main(jobs, move |e, cx| {
                 if e.camera != CameraState::On { return Err(format!("The camera is {}", camera(e))) }
-                if matches!(e.mode, Mode::Create(_)) { return Err("A gesture is already being recorded".to_string()) }
+                if matches!(e.mode, Mode::Create(_) | Mode::Fit(_)) { return Err("A gesture is already being recorded".to_string()) }
                 let replaces = match replaces {
                     Some(r) => match Gesture::parse(&r.to_lowercase()) {
                         Some(g) if !matches!(g, Gesture::Custom(_)) => Some(g),
@@ -648,6 +664,24 @@ fn call(name: &str, args: &Value, jobs: &Jobs) -> Answer {
             if let Some(a) = action { on_main(jobs, move |e, _| if let Some(d) = e.draft.as_mut() { d.action = Some(a) })?; }
             if result.get("still_recording").is_some() { Ok(result) } else { on_main(jobs, |e, _| draft_json(e, false)) }
         }
+        "fit_to_person" => {
+            on_main(jobs, |e, cx| {
+                if e.camera != CameraState::On { return Err(format!("The camera is {}", camera(e))) }
+                if matches!(e.mode, Mode::Create(_) | Mode::Fit(_)) { return Err("Something is already being recorded".to_string()) }
+                e.start_fitting(cx);
+                Ok(())
+            })??;
+            let until = Instant::now() + Duration::from_secs(240);
+            while Instant::now() < until && on_main(jobs, |e, _| matches!(e.mode, Mode::Fit(_)))? { wait(0.25) }
+            on_main(jobs, |e, _| fit_json(e))
+        }
+        "get_fit" => on_main(jobs, |e, _| fit_json(e)),
+        "keep_fit" => on_main(jobs, |e, cx| {
+            let Some(fit) = e.fitted.as_ref().map(|(_, o)| o.fit.clone()) else { return Err("Nothing is waiting to be kept. Use fit_to_person.".to_string()) };
+            e.keep_fit(fit, cx);
+            Ok(fit_json(e))
+        })?,
+        "reset_fit" => on_main(jobs, |e, cx| { e.keep_fit(gesture_core::fit::Fit::default(), cx); fit_json(e) }),
         "get_draft" => { let frames = args["frames"].as_bool().unwrap_or(false); on_main(jobs, move |e, _| draft_json(e, frames)) }
         "redo_try" => {
             let i = number(args, "try", 0.0, 1.0, 3.0)? as usize;

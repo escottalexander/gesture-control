@@ -29,7 +29,9 @@ impl Editor {
         if self.tab == Tab::Tutorial && tab != Tab::Tutorial {
             self.engine.update(cx, |e, cx| e.set_mode(Mode::Normal, cx));
         }
-        (self.tab, self.editing) = (tab, Editing::None);
+        // Nothing recorded there outlives the page.
+        if self.fitting { self.engine.update(cx, |e, cx| e.drop_fit(cx)) }
+        (self.tab, self.editing, self.fitting) = (tab, Editing::None, false);
         if tab == Tab::Tutorial { self.start_lesson(0, cx) }
         cx.notify();
     }
@@ -51,7 +53,7 @@ impl Editor {
 
     /// Called whenever the engine sees something.
     pub(super) fn check_lesson(&mut self, cx: &mut Context<Self>) {
-        if self.tab != Tab::Tutorial || self.lesson.done.is_some() || self.lesson.finished { return }
+        if self.tab != Tab::Tutorial || self.fitting || self.lesson.done.is_some() || self.lesson.finished { return }
         let engine = self.engine.read(cx);
         let Some(step) = tutorial::steps(&engine.ctl.config).get(self.lesson.step).copied() else { return };
         let seen = if step.practised() { engine.practice.as_ref().is_some_and(|p| p.finished) }
@@ -77,6 +79,7 @@ impl Editor {
 
     /// `room` is the width and height the page has. In a big window the steps sit beside a larger practice screen.
     pub(super) fn tutorial(&self, room: (f32, f32), cx: &mut Context<Self>) -> AnyElement {
+        if self.fitting { return self.fitting_page(cx) }
         let (width, height) = room;
         // The practice screen grows to fill the card's width, short enough that the steps above it still fit.
         let scale = ((width - 42.0) / p::W).min((height - ABOVE) / p::H).clamp(1.0, 3.0);
@@ -97,8 +100,10 @@ impl Editor {
             return page.child(card()
                 .child(div().text_size(px(18.0)).font_weight(FontWeight::SEMIBOLD).child("That's all of them"))
                 .child(div().text_sm().text_color(muted).child("Your gestures are on whenever you raise your hand. Everything here can be changed per app under Gestures in."))
+                .child(div().text_sm().text_color(muted).child("If a gesture is hard to do, or ordinary movements set one off, fit them to you: about two minutes."))
                 .child(div().flex().gap_2()
-                    .child(Button::new("lesson-done").primary().label("See every gesture").on_click(cx.listener(|me, _, _, cx| me.open_tab(Tab::Gestures, cx))))
+                    .child(Button::new("lesson-fit").primary().label("Fit gestures to me").on_click(cx.listener(|me, _, _, cx| me.open_fitting(cx))))
+                    .child(Button::new("lesson-done").outline().label("See every gesture").on_click(cx.listener(|me, _, _, cx| me.open_tab(Tab::Gestures, cx))))
                     .child(Button::new("lesson-again").outline().label("Start again").on_click(cx.listener(|me, _, _, cx| me.start_lesson(0, cx))))))
                 .into_any_element();
         }

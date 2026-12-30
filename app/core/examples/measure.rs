@@ -23,8 +23,7 @@ fn play(t: &moves::Trial, config: &Config) -> Vec<(f64, Gesture)> {
 fn main() {
     let mut args = std::env::args().skip(1).filter(|a| !a.starts_with("--")).map(|a| a.parse::<u64>().expect("a number"));
     let (each, seed) = (args.next().unwrap_or(200) as usize, args.next().unwrap_or(1));
-    let mut config = Config::default();
-    if let Ok(v) = std::env::var("M") { for kv in v.split(',') { let (k, v) = kv.split_once('=').unwrap(); let v: f32 = v.parse().unwrap(); match k { "front" => config.motion.swipe_in_front = v, "speed" => config.motion.swipe_speed = v, "quick" => config.motion.swipe_quick = v, "lean" => config.motion.swipe_lean = v, _ => panic!() } } }
+    let config = Config::default();
     #[derive(Default)]
     struct Row { n: usize, right: usize, wrong: usize, swiped: usize, other: usize, late: Vec<f64>, did: BTreeMap<String, usize> }
     let mut rows: BTreeMap<&str, Row> = BTreeMap::new();
@@ -48,5 +47,4 @@ fn main() {
     let (mut n, mut bad) = (0, 0);
     for k in moves::EVERYDAY { let r = &rows[k]; n += r.n; bad += r.swiped; println!("{k:<26}{:>7.1}%{:>9.1}%  {:?}", pct(r.swiped, r.n), pct(r.other, r.n), r.did) }
     println!("{:<26}{:>7.1}%", "all", pct(bad, n));
-    if std::env::var("M").is_ok() { eprintln!("{} | missed {:?} | {:?}", std::env::var("M").unwrap(), moves::SWIPES.map(|(k, _)| pct(rows[k].n - rows[k].right, rows[k].n)), moves::EVERYDAY.map(|k| pct(rows[k].swiped, rows[k].n))) }
 }

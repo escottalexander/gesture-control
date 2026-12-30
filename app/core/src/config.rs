@@ -1,5 +1,6 @@
 //! The settings file: what each gesture does in each app, plus timing.
 use crate::custom::{Custom, Kind};
+use crate::fit::Fit;
 use crate::keys;
 use serde::{Deserialize, Serialize, Deserializer, Serializer, de::Error};
 use std::{collections::BTreeMap, fmt, path::Path, str::FromStr};
@@ -382,6 +383,8 @@ pub struct Motion {
     pub head_speed: f32,
 }
 impl Motion {
+    /// Where the swipe distance slider is, compared with where it starts out. Fitted distances follow it.
+    pub fn distance_scale(&self) -> f32 { self.swipe_distance / Motion::default().swipe_distance }
     /// Palm lengths a swipe must travel. Up and down are shorter: a level hand is already
     /// unmistakable, and your hand often starts low in the picture.
     pub fn swipe_need(&self, g: Gesture) -> f32 {
@@ -422,6 +425,9 @@ pub struct Config {
     pub tweaks: BTreeMap<Gesture, Tweak>,
     pub timing: Timing,
     pub motion: Motion,
+    /// Limits fitted to you by the guided recording. Only these numbers are kept, never the recordings.
+    #[serde(skip_serializing_if = "Fit::is_empty")]
+    pub fit: Fit,
     /// Used in any app that doesn't set the gesture itself.
     pub everywhere: Gestures,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -512,6 +518,7 @@ impl Default for Config {
             skip_dictation_setup: false,
             timing: Timing::default(),
             motion: Motion::default(),
+            fit: Fit::default(),
             pause_when_away: true,
             show_panel: true,
             coach: false,

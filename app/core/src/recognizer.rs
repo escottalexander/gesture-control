@@ -1,6 +1,7 @@
 //! Turns a stream of camera frames into gesture events. Time is passed in, so it is easy to test.
 use crate::config::{ClickFinger, Controls, Gesture, Modifier, Motion, ScrollWith, Timing, Tweak};
 use crate::custom::{Custom, Kind, Snap};
+use crate::fit::Fit;
 use crate::poses::{Face, Hand, Point, Pose, Scene, dist};
 use std::collections::{BTreeMap, VecDeque};
 
@@ -166,7 +167,7 @@ enum Two { Deciding { hands: (Point, Point) }, Drag, Zoom { gap: f32 }, Ignored,
 const AFTER_ZOOM: f64 = 0.6;
 
 /// The little fingertip this close to the pinch, in hand sizes, is touching it; this far is apart again.
-const TOUCH: f32 = 0.32;
+pub const TOUCH: f32 = 0.32;
 const UNTOUCH: f32 = 0.5;
 /// Once the pinky has come this share of the way from where it rests, the cursor waits so the click lands where you aimed.
 const TOUCH_NEAR: f32 = 0.4;
@@ -176,6 +177,8 @@ fn tip_gap(h: &Hand, tip: usize) -> f32 {
     let meet = ((h.pts[4].0 + h.pts[8].0) / 2.0, (h.pts[4].1 + h.pts[8].1) / 2.0);
     dist(h.pts[tip], meet) / h.scale.max(1e-4)
 }
+/// How near the little finger is to the pinch, in hand sizes.
+pub fn pinky_gap(h: &Hand) -> f32 { tip_gap(h, 20) }
 /// The fingertips that click by touching the pinch: little finger (left click), middle (right click).
 const TOUCH_TIPS: [usize; 2] = [20, 12];
 
@@ -344,6 +347,8 @@ pub struct Recognizer {
     pub click_finger: ClickFinger,
     pub controls: Controls,
     pub tweaks: BTreeMap<Gesture, Tweak>,
+    /// This person's own limits.
+    pub fit: Fit,
     /// The other hand is holding the modifier pose.
     pub modified: bool,
     modifier_hand: Option<ModifierHand>,
@@ -433,7 +438,7 @@ impl Held {
 impl Recognizer {
     pub fn new(timing: Timing, motion: Motion) -> Self {
         Recognizer { timing, motion, awake: false, keep_awake: false, customs: vec![], toggles: vec![],
-                     pause_when_away: true, click_finger: ClickFinger::Ring, controls: Controls::default(), tweaks: BTreeMap::new(), modified: false,
+                     pause_when_away: true, click_finger: ClickFinger::Ring, controls: Controls::default(), tweaks: BTreeMap::new(), fit: Fit::default(), modified: false,
                      modifier_hand: None, wake: Held::default(), paused: false, recording: false, can_discard: false, t: Track::default(),
                      palm_ready: None, pinch: None, last_click: None, own: Held::default(), both: Held::default(),
                      recent: VecDeque::new(), last_turn: 0.0, away_since: None, blocked: BTreeMap::new(), gait: Gait::new(), near: None, near_hinted: false, last_own: f64::MIN, now: 0.0, face: None, stroke: None }
@@ -798,7 +803,7 @@ impl Recognizer {
     fn at_face(&self, hand: &Hand) -> bool {
         let Some((c, height)) = self.face else { return false };
         let over = |p: Point| ((p.0 - c.0) / (0.42 * height)).hypot((p.1 - (c.1 - 0.1 * height)) / (0.65 * height)) < 1.0;
-        hand.scale < self.motion.swipe_in_front * height && [8, 12, 16].iter().filter(|&&i| over(hand.pts[i])).count() >= 2
+        hand.scale < self.fit.in_front.unwrap_or(self.motion.swipe_in_front) * height && [8, 12, 16].iter().filter(|&&i| over(hand.pts[i])).count() >= 2
     }
 
     /// The movement that ends now, back to where the hand set off in this direction.
@@ -853,9 +858,10 @@ impl Recognizer {
     /// Real swipes are quick, made with an open hand, and set off from the air in front of you.
     fn everyday(&self, g: Gesture, s: &Stroke) -> Option<Everyday> {
         let upright = matches!(g, Gesture::SwipeLeft | Gesture::SwipeRight);
-        if s.speed < self.motion.swipe_speed { return Some(Everyday::Slow) }
+        let mine = self.fit.swipes.get(&g);
+        if s.speed < mine.map_or(self.motion.swipe_speed, |m| m.speed) { return Some(Everyday::Slow) }
         // Most of the way was something else, such as the tracker finding its place again.
-        if s.distance < 0.6 * self.motion.swipe_need(g) { return Some(Everyday::Short) }
+        if s.distance < 0.6 * self.need(g) { return Some(Everyday::Short) }
         if s.arriving { return Some(Everyday::Arriving) }
         if s.shaped < 0.6 { return Some(Everyday::Turned) }
         // Level hands don't scratch or brush. An upright one may, unless it's really quick.
@@ -865,7 +871,7 @@ impl Recognizer {
         if upright && s.turns >= RESTLESS && !quick { return Some(Everyday::Restless) }
         if upright && s.at_face && (!quick || s.now < 3.0) { return Some(Everyday::AtFace) }
         if s.open < if upright { 0.5 } else { 0.3 } { return Some(Everyday::Closed) }
-        if upright { return (s.lean > self.motion.swipe_lean).then_some(Everyday::Turned) }
+        if upright { return (s.lean > mine.map_or(self.motion.swipe_lean, |m| m.lean)).then_some(Everyday::Turned) }
         if s.sideways > 0.5 && s.from_face || s.sideways > 0.5 && self.t.path.iter().rev().take(6).any(|x| x.at_face) { return Some(Everyday::Sideways) }
         // A swipe down is over in a palm length or two, so by now it's slowing. A hand on its way to
         // your lap is still speeding up.
@@ -1010,11 +1016,12 @@ impl Recognizer {
         if using.iter().any(|u| *u) {
             let (mut clicked, mut busy) = (None, false);
             let waited = p.near.is_some_and(|t| now - t > FLICK_WITHIN);
+            let touch = [self.fit.touch.unwrap_or(TOUCH), TOUCH];
             for (k, f) in p.touch.iter_mut().enumerate().filter(|(k, _)| using[*k]) {
                 let gap = tip_gap(hand, TOUCH_TIPS[k]);
                 if f.touching {
                     if gap > UNTOUCH { f.touching = false }
-                } else if gap < TOUCH {
+                } else if gap < touch[k] {
                     f.touching = true;
                     clicked = clicked.or(Some(k));
                 }
@@ -1136,7 +1143,7 @@ impl Recognizer {
         let peak = if rested { Some(std::mem::take(&mut self.t.peak)).filter(|_| !std::mem::take(&mut self.t.swiped)) } else { None };
         if rested { self.t.rested_at = now }
         let room = if self.modified { MODIFIED_SWIPE } else { 1.0 };
-        let need = |g: Gesture| room * self.tweak(g).distance.unwrap_or(self.motion.swipe_need(g));
+        let need = |g: Gesture| room * self.need(g);
         let ready = |g: Gesture| !self.standard_off(g) && !self.is_blocked(g, now);
         if let Some((px, py)) = peak {
             let short = |v: f32, g: Gesture| v.abs() >= 0.55 * need(g) && v.abs() < need(g) && ready(g);
@@ -1156,6 +1163,10 @@ impl Recognizer {
         self.emit_swipe(g, now)
     }
 
+    /// How far this swipe has to go, in palm lengths: as set for it, as fitted to you, or the usual.
+    fn need(&self, g: Gesture) -> f32 {
+        self.tweak(g).distance.or(self.fit.swipes.get(&g).map(|f| f.distance * self.motion.distance_scale())).unwrap_or(self.motion.swipe_need(g))
+    }
     fn is_blocked(&self, g: Gesture, now: f64) -> bool { self.blocked.get(&g).is_some_and(|t| now < *t) }
 
     fn emit_swipe(&mut self, g: Gesture, now: f64) -> Option<Event> {

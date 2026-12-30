@@ -40,6 +40,12 @@ choose an X11 (Xorg) session; on Windows, nothing needs allowing.
 
 **Tutorial** (under Setup) walks through each basic gesture: it shows how, then lets you try it on a practice screen that only your hands can move, and lets you change what each one does as you go.
 
+**Fit gestures to me** (under Tuning, and at the end of the tutorial) fits the limits to your hand, speed and style. You do each swipe three
+times and the other basic gestures twice, plus a few movements that shouldn't count, such as scratching your face. If one goes wrong it says why
+and asks again. You see what would change and can try it before keeping it; it's never kept if it does worse on your own recording than the
+standard limits. Only the resulting numbers are stored, in the app's settings on your computer: no pictures and no recorded movements. Reset puts
+the standard limits back.
+
 Raise your hand straight up, palm flat to the camera, and hold it still for a full second to turn gestures on. They stay on until you raise your hand and curl it into a fist.
 Turning your head away pauses them.
 
@@ -92,11 +98,14 @@ With **Coach me** on (Settings), the panel says when a gesture nearly matched ("
 **Try it** highlights the matching row without doing anything. **Tuning > Record samples** saves 30 seconds of
 tracked points (never video) for a gesture that keeps getting missed.
 
+A swipe has to be quick, with the hand held the right way and out in front of you. Scratching your face, brushing your hair, adjusting your
+glasses or resting your chin on your hand are left alone. If you talk with your hands a lot, some of that can still pass for a swipe: try **Fit gestures to me**.
+
 ## Agents
 
 Claude and other agents can do everything the settings window does through an MCP server built into the app: see and change
 what every gesture does, change any setting, record new gestures (the person does them in front of the camera), trim or redo
-tries, test and keep them, watch what gets recognized, and save and analyze samples. Add it to Claude Code with the command
+tries, test and keep them, fit the limits to the person, watch what gets recognized, and save and analyze samples. Add it to Claude Code with the command
 shown in **Settings → Agents**. It's made for setting up apps: `find_app` gives an app's id (a bundle id on a Mac, the
 program's name on Windows, the window class on Linux), `list_app_shortcuts` reads
 every command in its menus, `suggest_setup` proposes gestures from them, `apply_starter` puts a ready-made set on it, and

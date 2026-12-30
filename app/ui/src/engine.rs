@@ -2,7 +2,8 @@
 use async_channel::Sender;
 use gesture_core::config::{Config, Gesture};
 use gesture_core::custom::{Custom, Kind, Parts, Recorder};
-use gesture_core::controller::{Controller, Effect, Reply, State, View};
+use gesture_core::controller::{Controller, Effect, Reply, Sound, State, View};
+use gesture_core::fit::{Fit, Fitting, Outcome};
 use gesture_core::poses::Scene;
 use gesture_core::practice::Practice;
 use gesture_core::recognizer::Event;
@@ -29,6 +30,8 @@ pub enum Mode {
     TryOut(String),
     /// Recording a gesture of your own.
     Create(Recorder),
+    /// Fitting the limits to this person: they do each gesture and some everyday movements.
+    Fit(Box<Fitting>),
 }
 
 #[derive(Clone, PartialEq)]
@@ -45,6 +48,8 @@ pub struct Engine {
     pub last: Option<(Event, Instant)>,
     /// A gesture just recorded, with notes about it, waiting to be kept or dropped.
     pub draft: Option<Draft>,
+    /// Limits just fitted, waiting to be kept or dropped, with the recordings they came from.
+    pub fitted: Option<(Box<Fitting>, Outcome)>,
     /// The last few seconds, for testing a new gesture.
     pub recent: std::collections::VecDeque<gesture_core::custom::Snap>,
     last_failure: Option<Instant>,
@@ -132,7 +137,7 @@ impl Engine {
         };
         let mut me = Engine {
             ctl: Controller::new(config), scene: Scene::default(), mode: Mode::Normal, camera: CameraState::Off, config_error,
-            save_error: None, last: None, draft: None, recent: Default::default(), last_failure: None, start: Instant::now(), tracker: None,
+            save_error: None, last: None, draft: None, fitted: None, recent: Default::default(), last_failure: None, start: Instant::now(), tracker: None,
             generation: 0, to_ui, to_worker, front: String::new(), replay, capture: None, last_capture: None,
             log: Default::default(), logged: 0, now: 0.0, practice: None, welcome,
         };
@@ -155,14 +160,16 @@ impl Engine {
             None => Source::Camera(self.ctl.config.camera.clone()),
         };
         let (send, generation) = (self.to_ui.clone(), self.generation);
-        self.tracker = Some(Tracker::start(source, resources(), move |u| { let _ = send.try_send((generation, Message::Hand(u))); }));
+        let tracker = Tracker::start(source, resources(), move |u| { let _ = send.try_send((generation, Message::Hand(u))); });
+        tracker.set_limits(self.ctl.config.fit.shapes.unwrap_or_default());
+        self.tracker = Some(tracker);
     }
     pub fn stop_camera(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
         (self.tracker, self.scene, self.camera) = (None, Scene::default(), CameraState::Off);
         let effects = self.ctl.release_all(); // nothing could stop a recording or a drag without a camera
         self.perform(effects);
-        if matches!(self.mode, Mode::Create(_)) { self.mode = Mode::Normal }
+        if matches!(self.mode, Mode::Create(_) | Mode::Fit(_)) { self.mode = Mode::Normal }
         self.ctl.rec.awake = false;
         cx.emit(Changed);
         cx.notify();
@@ -227,6 +234,13 @@ impl Engine {
                 }
                 self.set_mode(Mode::Normal, cx);
             }
+            return;
+        }
+        if let Mode::Fit(f) = &mut self.mode {
+            let before = (f.step(), f.capturing());
+            if let Some(s) = f.update(&self.scene, now) && self.replay.is_none() { actions::play(s) }
+            if before != (f.step(), f.capturing()) { cx.emit(Changed) }
+            self.finish_fitting(cx);
             return;
         }
         // Before anything this frame, so the moment practice is finished is noticed straight away.
@@ -339,6 +353,52 @@ impl Engine {
         r.replaces = replaces;
         self.set_mode(Mode::Create(r), cx);
     }
+    // ---- fitting the limits to someone ----
+    pub fn start_fitting(&mut self, cx: &mut Context<Self>) {
+        self.fitted = None;
+        self.set_mode(Mode::Fit(Box::new(Fitting::new(&self.ctl.config))), cx);
+    }
+    /// Skips a step, say.
+    pub fn change_fitting(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Fitting)) {
+        if let Mode::Fit(f) = &mut self.mode { change(f) }
+        self.finish_fitting(cx);
+        cx.emit(Changed);
+        cx.notify();
+    }
+    /// Does one step again, keeping the rest.
+    pub fn redo_fit(&mut self, step: usize, cx: &mut Context<Self>) {
+        let Some((mut f, _)) = self.fitted.take() else { return };
+        f.redo(step);
+        self.set_mode(Mode::Fit(f), cx);
+    }
+    fn finish_fitting(&mut self, cx: &mut Context<Self>) {
+        if !matches!(&self.mode, Mode::Fit(f) if f.done()) { return }
+        if let Mode::Fit(f) = std::mem::replace(&mut self.mode, Mode::Normal) {
+            let outcome = f.outcome();
+            let fit = outcome.fit.clone();
+            self.fitted = Some((f, outcome));
+            // Recognizing with the new limits, but doing nothing, so they can be tried before they're kept.
+            self.set_mode(Mode::TryOut(String::new()), cx);
+            self.use_fit(&fit);
+            if self.replay.is_none() { actions::play(Sound::Ready) }
+        }
+    }
+    fn use_fit(&mut self, fit: &Fit) {
+        self.ctl.rec.fit = fit.clone();
+        if let Some(t) = &self.tracker { t.set_limits(fit.shapes.unwrap_or_default()) }
+    }
+    /// Stops, or throws away what's waiting to be kept.
+    pub fn drop_fit(&mut self, cx: &mut Context<Self>) {
+        self.fitted = None;
+        let fit = self.ctl.config.fit.clone();
+        self.use_fit(&fit);
+        self.set_mode(Mode::Normal, cx);
+    }
+    pub fn keep_fit(&mut self, fit: Fit, cx: &mut Context<Self>) {
+        self.edit(cx, |c| c.fit = fit);
+        self.drop_fit(cx);
+    }
+
     pub fn keep_draft(&mut self, cx: &mut Context<Self>) {
         let Some(d) = self.draft.take() else { return };
         let (c, action) = (d.custom, d.action);
@@ -418,14 +478,16 @@ impl Engine {
         let mut config = self.ctl.config.clone();
         change(&mut config);
         self.save_error = config.save(&config_path()).err().map(|e| format!("Settings weren't saved: {e}"));
+        let fit = config.fit.clone();
         self.ctl.set_config(config);
+        self.use_fit(&fit);
         self.choose_gestures();
         cx.emit(Changed);
         cx.notify();
     }
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         match Config::load(&config_path()) {
-            Ok(c) => { self.ctl.set_config(c); self.choose_gestures(); self.config_error = None }
+            Ok(c) => { let fit = c.fit.clone(); self.ctl.set_config(c); self.use_fit(&fit); self.choose_gestures(); self.config_error = None }
             Err(e) => self.config_error = Some(e),
         }
         cx.emit(Changed);
@@ -442,6 +504,7 @@ impl Engine {
             Mode::Normal => Some(self.ctl.view()),
             Mode::TryOut(_) => None,
             Mode::Create(r) => Some(r.view()),
+            Mode::Fit(f) => Some(f.view()),
         }
     }
 

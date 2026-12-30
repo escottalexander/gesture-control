@@ -125,7 +125,7 @@ impl Controller {
             || c.modified_action(bundle_id, g).is_some() || combos.iter().any(|x| x.first == g || x.then == g);
         self.rec.customs = c.custom.iter().filter(|x: &&Custom| wanted(x.replaces.unwrap_or(Gesture::Custom(x.id)))).cloned().collect();
         self.rec.pause_when_away = c.pause_when_away;
-        (self.rec.controls, self.rec.tweaks) = (c.controls.clone(), c.tweaks.clone());
+        (self.rec.controls, self.rec.tweaks, self.rec.fit) = (c.controls.clone(), c.tweaks.clone(), c.fit.clone());
         self.rec.click_finger = c.click_finger;
     }
 

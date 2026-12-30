@@ -19,6 +19,7 @@ use gpui_component::switch::Switch;
 use gpui_component::{ActiveTheme, Disableable, Root, Sizable};
 use std::time::{Duration, Instant};
 
+mod fitting;
 mod tutorial;
 #[derive(Clone, Copy, PartialEq)]
 
@@ -93,6 +94,8 @@ struct Tuner { label: &'static str, help: &'static str, unit: &'static str, get:
 pub struct Editor {
     engine: Entity<Engine>,
     lesson: tutorial::Lesson,
+    /// The Tutorial page is fitting gestures to you.
+    fitting: bool,
     live: Entity<Live>,
     stage: Entity<tutorial::Stage>,
     tab: Tab,
@@ -152,8 +155,10 @@ impl Editor {
     pub fn show(engine: Entity<Engine>, cx: &mut App) {
         if let Some(h) = cx.try_global::<Window1>().map(|w| w.0)
             && h.update(cx, |_, window, _| window.activate_window()).is_ok() { cx.activate(true); return }
+        // GESTURE_CONTROL_SIZE, such as 1660x980, for looking at big windows during development.
+        let (w, h) = std::env::var("GESTURE_CONTROL_SIZE").ok().and_then(|s| { let (w, h) = s.split_once('x')?; Some((w.parse().ok()?, h.parse().ok()?)) }).unwrap_or((1040.0, 700.0));
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(1040.0), px(700.0)), cx)),
+            window_bounds: Some(WindowBounds::centered(None, size(px(w), px(h)), cx)),
             window_min_size: Some(size(px(860.0), px(520.0))),
             titlebar: Some(TitlebarOptions { title: Some("Gesture Control".into()), ..Default::default() }),
             ..Default::default()
@@ -224,16 +229,19 @@ impl Editor {
             Ok("create") => (Tab::Create, scope),
             Ok("basics" | "controls") => (Tab::Controls, scope),
             Ok("settings") => (Tab::Settings, scope),
-            Ok("tutorial") => (Tab::Tutorial, Scope::Everywhere),
+            Ok("tutorial" | "fit") => (Tab::Tutorial, Scope::Everywhere),
             Ok(id) => (Tab::Gestures, Scope::App(id.into())),
             Err(_) => (Tab::Gestures, scope),
         };
-        if tab == Tab::Tutorial {
+        // Opening the window partway through a recording, which an agent may have started, goes straight to it.
+        let fitting = std::env::var("GESTURE_CONTROL_PAGE").is_ok_and(|p| p == "fit") || matches!(engine.read(cx).mode, Mode::Fit(_)) || engine.read(cx).fitted.is_some();
+        let tab = if fitting { Tab::Tutorial } else { tab };
+        if tab == Tab::Tutorial && !fitting {
             // GESTURE_CONTROL_STEP starts partway through, for checking a step during development.
             let step = std::env::var("GESTURE_CONTROL_STEP").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
             cx.spawn(async move |this, cx| { let _ = this.update(cx, |me: &mut Editor, cx| { me.open_tab(Tab::Tutorial, cx); if step > 0 { me.start_lesson(step, cx) } }); }).detach();
         }
-        Editor { engine, lesson: tutorial::Lesson::default(), live, stage, tab, scope, editing: Editing::None, tuners, fields, field_error: None, name, parts: Parts::OneHand, kind: Kind::Hold, modified: false, details: None, _subs: subs }
+        Editor { engine, lesson: tutorial::Lesson::default(), fitting, live, stage, tab, scope, editing: Editing::None, tuners, fields, field_error: None, name, parts: Parts::OneHand, kind: Kind::Hold, modified: false, details: None, _subs: subs }
     }
 
     // ---- changes ----
@@ -997,6 +1005,7 @@ impl Editor {
                         let c = me.engine.read(cx).ctl.config.clone();
                         for t in &me.tuners { let v = (t.get)(&c); t.state.update(cx, |s, cx| s.set_value(v, window, cx)) }
                     }))))
+            .child(self.fitted_box(cx))
             .child(group("Timing and distance", None, self.tuners.iter().map(|t| {
                     let v = t.state.read(cx).value().end();
                     let shown = if v >= 100.0 { format!("{v:.0}{}", t.unit) } else { format!("{v:.2}{}", t.unit) };
