@@ -366,6 +366,14 @@ impl Default for Timing {
 #[serde(default)]
 pub struct Motion {
     pub swipe_distance: f32, pub swipe_window: f64, pub swipe_cooldown: f64,
+    /// How fast a swipe must get, in palm lengths a second. Slower is a hand moving about.
+    pub swipe_speed: f32,
+    /// This fast, it's a swipe even right at your face, where slower ones are taken for scratching or brushing hair.
+    pub swipe_quick: f32,
+    /// A hand this large, as a share of your face's height, is held out in front of it rather than touching it.
+    pub swipe_in_front: f32,
+    /// How far from upright the hand may lean while swiping left or right, in degrees.
+    pub swipe_lean: f32,
     pub scroll_speed: f32,
     /// Screen points the cursor moves per palm length.
     pub cursor_speed: f32,
@@ -382,7 +390,7 @@ impl Motion {
 }
 impl Default for Motion {
     fn default() -> Self {
-        Motion { swipe_distance: 1.1, swipe_window: 0.4, swipe_cooldown: 1.0, scroll_speed: 1400.0, cursor_speed: 420.0, head_speed: 1600.0 }
+        Motion { swipe_distance: 1.1, swipe_window: 0.4, swipe_cooldown: 1.0, swipe_speed: 5.5, swipe_quick: 10.0, swipe_in_front: 0.6, swipe_lean: 30.0, scroll_speed: 1400.0, cursor_speed: 420.0, head_speed: 1600.0 }
     }
 }
 

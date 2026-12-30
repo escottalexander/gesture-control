@@ -79,7 +79,49 @@ struct Track {
     swiped: bool,
     /// When the hand was last resting: only movement since then counts.
     rested_at: f64,
+    /// The last second or so of where the hand was, for telling a swipe from everyday movement.
+    path: VecDeque<Step>,
 }
+
+/// One moment of the hand's way: how big it looked, and whether it was at the face.
+#[derive(Clone, Copy, Debug)]
+struct Step { t: f64, at: Point, size: f32, open: bool, level: bool, lean: f32, sideways: bool, at_face: bool, /** Still coming into the picture. */ edge: bool }
+
+/// What a hand did on its way across, up or down, in palm lengths and seconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Stroke {
+    pub distance: f32,
+    /// The fastest part, over three frames, in palm lengths a second, and how fast it is now.
+    pub speed: f32, pub now: f32,
+    pub seconds: f64,
+    /// The share of it with an open hand, with the hand held right (upright across, level up and down),
+    /// and with the fingers pointing sideways across the picture.
+    pub open: f32, pub shaped: f32, pub sideways: f32,
+    /// How far the hand leaned from upright, in degrees, halfway.
+    pub lean: f32,
+    /// It set off from the face: fingertips in your hair, on your cheek or at your glasses.
+    pub from_face: bool,
+    /// It is at the face now, so it may be going there.
+    pub at_face: bool,
+    /// It has been going since the hand came into the picture.
+    pub arriving: bool,
+    /// How often the hand turned about, on the move, in the second or two before.
+    pub turns: u32,
+    /// Held level and still, low in the picture, before going down out of it: there's no room to stop in view.
+    pub settled: bool,
+    /// The hand's size as a share of your face's. Reaching out makes it larger. 0 if no face is in view.
+    pub size: f32,
+}
+/// The fastest a hand really moves, in palm lengths a second. Beyond it, the tracker lost its place.
+const TOP_SPEED: f32 = 24.0;
+/// A sweeping hand blurs out of sight for a frame or few. Longer than this and it's another movement.
+const SWIPE_GAP: f64 = 0.17;
+/// A hand that has turned about this often just before is talking or waving, not about to swipe.
+const RESTLESS: u32 = 2;
+/// How long a way back to look for what the hand did before.
+const PATH: f64 = 1.8;
+/// Slower than this along the way, in palm lengths a second, the movement hasn't begun.
+const SETS_OFF: f32 = 1.0;
 
 /// A finger pointing at the screen: since when, when it last looked like one, and its lean, smoothed.
 #[derive(Clone, Copy)]
@@ -115,7 +157,7 @@ const NEAR: f32 = 1.6;
 /// Where the hand was, and whether its shape can be part of a swipe.
 #[derive(Clone, Copy, Debug)]
 /// `level`: palm towards the floor, for swiping up and down.
-struct Mark { t: f64, at: Point, sweeps: bool, open: bool, level: bool }
+struct Mark { size: f32, t: f64, at: Point, sweeps: bool, open: bool, level: bool }
 
 /// The second hand while pinching. `Resting`: it only looked like a pinch (curled on a rail, say)
 /// and stayed put while this hand moved, so the cursor carries on as if it weren't there.
@@ -329,7 +371,16 @@ pub struct Recognizer {
     last_own: f64,
     /// The latest frame.
     now: f64,
+    /// The middle of your face and its height, if it's in view.
+    face: Option<(Point, f32)>,
+    /// The latest movement that went as far as a swipe, and why it wasn't one if it wasn't.
+    pub stroke: Option<(Gesture, Stroke, Option<Everyday>)>,
 }
+
+/// Why a movement that went far enough isn't a swipe.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Everyday { /** Unhurried, like a hand moving while you talk. */ Slow, /** One of many movements, as when you talk. */ Restless, /** Not in one go. */ Short, /** Set off from the face. */ FromFace, /** At the face just now. */ AtFace, /** The hand came into the picture like that. */ Arriving, /** Leaning over, or not held that way for most of it. */ Turned, /** The hand wasn't open. */ Closed,
+    /** Fingers sideways at the face, as in scratching. */ Sideways, /** The hand is on its way down, out of view. */ Lowering }
 
 fn opposite(g: Gesture) -> Gesture {
     match g {
@@ -385,7 +436,7 @@ impl Recognizer {
                      pause_when_away: true, click_finger: ClickFinger::Ring, controls: Controls::default(), tweaks: BTreeMap::new(), modified: false,
                      modifier_hand: None, wake: Held::default(), paused: false, recording: false, can_discard: false, t: Track::default(),
                      palm_ready: None, pinch: None, last_click: None, own: Held::default(), both: Held::default(),
-                     recent: VecDeque::new(), last_turn: 0.0, away_since: None, blocked: BTreeMap::new(), gait: Gait::new(), near: None, near_hinted: false, last_own: f64::MIN, now: 0.0 }
+                     recent: VecDeque::new(), last_turn: 0.0, away_since: None, blocked: BTreeMap::new(), gait: Gait::new(), near: None, near_hinted: false, last_own: f64::MIN, now: 0.0, face: None, stroke: None }
     }
 
     /// While dictating, only the end of the gesture, a fist, and start/finish gestures count.
@@ -406,6 +457,7 @@ impl Recognizer {
 
     pub fn update(&mut self, scene: &Scene, now: f64) -> Vec<Event> {
         self.now = now;
+        self.face = scene.face.as_ref().map(|f| (((f.pts[10].0 + f.chin().0) / 2.0, (f.pts[10].1 + f.chin().1) / 2.0), f.height));
         let mut events = vec![];
         self.notice_away(scene, now);
         let empty = Scene::default();
@@ -735,8 +787,90 @@ impl Recognizer {
         let at = self.steady_center(hand);
         // Curved and tilted hands sweep too; a pinch or fist is the hand coming back.
         let sweeps = !matches!(hand.pose, Pose::Pinch | Pose::Bunch | Pose::Fist | Pose::Thumb | Pose::ThumbDown | Pose::ThumbLeft | Pose::Chin);
-        self.t.trail.push_back(Mark { t: now, at, sweeps, open: hand.pose.is_open(), level: hand.level() });
+        self.t.path.push_back(Step { t: now, at, size: hand.scale, open: hand.pose.is_open(), level: hand.level(), lean: hand.lean(), sideways: hand.sideways(), at_face: self.at_face(hand), edge: hand.at_edge() });
+        while self.t.path.front().is_some_and(|s| now - s.t > PATH) { self.t.path.pop_front(); }
+        self.t.trail.push_back(Mark { size: hand.scale, t: now, at, sweeps, open: hand.pose.is_open(), level: hand.level() });
         while self.t.trail.front().is_some_and(|s| now - s.t > self.motion.swipe_window) { self.t.trail.pop_front(); }
+    }
+
+    /// Fingertips on the face or in the hair, and the hand no nearer the camera than the face is. Reaching
+    /// out in front of it, as for a swipe, the hand looks larger.
+    fn at_face(&self, hand: &Hand) -> bool {
+        let Some((c, height)) = self.face else { return false };
+        let over = |p: Point| ((p.0 - c.0) / (0.42 * height)).hypot((p.1 - (c.1 - 0.1 * height)) / (0.65 * height)) < 1.0;
+        hand.scale < self.motion.swipe_in_front * height && [8, 12, 16].iter().filter(|&&i| over(hand.pts[i])).count() >= 2
+    }
+
+    /// The movement that ends now, back to where the hand set off in this direction.
+    pub fn stroke_of(&self, g: Gesture) -> Stroke {
+        let way = if matches!(g, Gesture::SwipeRight | Gesture::SwipeDown) { 1.0 } else { -1.0 };
+        let along = |p: Point| way * if matches!(g, Gesture::SwipeLeft | Gesture::SwipeRight) { p.0 } else { p.1 };
+        let p: Vec<&Step> = self.t.path.iter().collect();
+        let Some(end) = p.last() else { return Stroke::default() };
+        let mut sizes: Vec<f32> = p.iter().filter(|s| end.t - s.t < 0.3).map(|s| s.size).collect();
+        sizes.sort_by(f32::total_cmp);
+        let size = sizes[sizes.len() / 2].max(1e-4);
+        // Over three frames, so one frame of jitter is neither a start nor a burst.
+        let pace = |i: usize| { let (a, b) = (p[i.saturating_sub(1)], p[(i + 1).min(p.len() - 1)]); if b.t > a.t { along((b.at.0 - a.at.0, b.at.1 - a.at.1)) / size / (b.t - a.t) as f32 } else { 0.0 } };
+        // It may have just stopped.
+        let last = (0..p.len()).rev().take_while(|&i| end.t - p[i].t < 0.2).find(|&i| pace(i) > SETS_OFF).unwrap_or(p.len() - 1);
+        let mut start = last;
+        // One slow frame on the way is the tracker, not a stop.
+        while start > 0 && (pace(start - 1) > SETS_OFF || start > 1 && pace(start - 2) > SETS_OFF) { start -= 1 }
+        let s = &p[start..=last];
+        let share = |f: fn(&Step) -> bool| s.iter().filter(|x| f(x)).count() as f32 / s.len() as f32;
+        // Where it was just before setting off.
+        let before: Vec<_> = p.iter().filter(|x| x.t > p[start].t - 0.2 && x.t <= p[start].t + 0.04).collect();
+        Stroke {
+            distance: along((p[last].at.0 - s[0].at.0, p[last].at.1 - s[0].at.1)) / size,
+            speed: (start..=last).map(pace).fold(0.0, f32::max), now: pace(p.len() - 1),
+            seconds: p[last].t - s[0].t, open: share(|x| x.open), sideways: share(|x| x.sideways),
+            shaped: share(if matches!(g, Gesture::SwipeLeft | Gesture::SwipeRight) { |x| !x.level } else { |x| x.level }),
+            lean: s[s.len() / 2].lean, at_face: end.at_face, arriving: self.t.hand_since.is_some_and(|t| p[start].t - t < 0.1) && s[0].edge && {
+                // Slanting in from below or the side. Some people raise a hand and sweep in one go, but level.
+                let (dx, dy) = ((p[last].at.0 - s[0].at.0).abs(), (p[last].at.1 - s[0].at.1).abs());
+                matches!(g, Gesture::SwipeUp | Gesture::SwipeDown) || dy > 0.35 * dx
+            },
+            settled: end.edge && s[0].at.1 > 0.6 && p[start].t - p[0].t > 0.35
+                && p.iter().filter(|x| x.t <= p[start].t && x.t > p[start].t - 0.35).all(|x| x.level && !x.sideways && dist(x.at, s[0].at) < 0.3 * size),
+            turns: {
+                // Each time the hand, on the move, heads another way than it last did.
+                let step = |i: usize| ((p[i + 2].at.0 - p[i].at.0) / size, (p[i + 2].at.1 - p[i].at.1) / size, (p[i + 2].t - p[i].t).max(1e-3) as f32);
+                let mut heading: Option<Point> = None;
+                (0..start.saturating_sub(2)).fold(0, |n, i| {
+                    let (x, y, dt) = step(i);
+                    if x.hypot(y) / dt < 2.5 { return n }
+                    let turned = heading.is_some_and(|h| h.0 * x + h.1 * y < 0.0);
+                    if heading.is_none() || turned { heading = Some((x, y)) }
+                    n + turned as u32
+                })
+            },
+            from_face: before.iter().filter(|x| x.at_face).count() * 2 > before.len(),
+            size: self.face.map_or(0.0, |f| size / f.1),
+        }
+    }
+
+    /// Real swipes are quick, made with an open hand, and set off from the air in front of you.
+    fn everyday(&self, g: Gesture, s: &Stroke) -> Option<Everyday> {
+        let upright = matches!(g, Gesture::SwipeLeft | Gesture::SwipeRight);
+        if s.speed < self.motion.swipe_speed { return Some(Everyday::Slow) }
+        // Most of the way was something else, such as the tracker finding its place again.
+        if s.distance < 0.6 * self.motion.swipe_need(g) { return Some(Everyday::Short) }
+        if s.arriving { return Some(Everyday::Arriving) }
+        if s.shaped < 0.6 { return Some(Everyday::Turned) }
+        // Level hands don't scratch or brush. An upright one may, unless it's really quick.
+        let quick = s.speed >= self.motion.swipe_quick;
+        if upright && s.from_face && !quick { return Some(Everyday::FromFace) }
+        // It may be going to the face, or just past it: the next moments tell.
+        if upright && s.turns >= RESTLESS && !quick { return Some(Everyday::Restless) }
+        if upright && s.at_face && (!quick || s.now < 3.0) { return Some(Everyday::AtFace) }
+        if s.open < if upright { 0.5 } else { 0.3 } { return Some(Everyday::Closed) }
+        if upright { return (s.lean > self.motion.swipe_lean).then_some(Everyday::Turned) }
+        if s.sideways > 0.5 && s.from_face || s.sideways > 0.5 && self.t.path.iter().rev().take(6).any(|x| x.at_face) { return Some(Everyday::Sideways) }
+        // A swipe down is over in a palm length or two, so by now it's slowing. A hand on its way to
+        // your lap is still speeding up.
+        if s.distance > 3.0 || g == Gesture::SwipeDown && !s.settled && s.now > 0.9 * s.speed { return Some(Everyday::Lowering) }
+        None
     }
 
     /// The hand's middle, without the rocking of walking.
@@ -979,12 +1113,17 @@ impl Recognizer {
 
         // How far the sweeping shapes travelled, step by step, held upright or level.
         // A jump bigger than a hand can move in a frame is the tracker losing its place, not a swipe.
-        let jump = 0.6 * hand.scale;
+        // Measured by the hand's usual size here: a hand turning away looks smaller, which would stretch
+        // a small movement into a swipe.
+        let mut sizes: Vec<f32> = self.t.trail.iter().map(|m| m.size).collect();
+        sizes.sort_by(f32::total_cmp);
+        let palm = hand.scale.max(sizes[sizes.len() / 2]);
+        let jump = |dt: f64| (dt as f32 * TOP_SPEED).max(0.6) * palm;
         let travel = |level: bool| {
             let (x, y) = self.t.trail.iter().zip(self.t.trail.iter().skip(1))
-                .filter(|(a, b)| a.t >= self.t.rested_at && a.sweeps && b.sweeps && a.level == level && b.level == level && b.t - a.t < 0.1 && dist(a.at, b.at) < jump)
+                .filter(|(a, b)| a.t >= self.t.rested_at && a.sweeps && b.sweeps && a.level == level && b.level == level && b.t - a.t < SWIPE_GAP && dist(a.at, b.at) < jump(b.t - a.t))
                 .fold((0.0, 0.0), |(x, y), (a, b)| (x + b.at.0 - a.at.0, y + b.at.1 - a.at.1));
-            (x / hand.scale, y / hand.scale)
+            (x / palm, y / palm)
         };
         // Across needs an open hand at some point: moving with two fingers up is just moving.
         let (ax, ay) = if self.t.trail.iter().any(|m| m.open && !m.level) { travel(false) } else { (0.0, 0.0) };
@@ -1006,9 +1145,15 @@ impl Recognizer {
             let g = if py > 0.0 { Gesture::SwipeDown } else { Gesture::SwipeUp };
             if short(py, g) { return Some(Event::NearMiss(g, Miss::Short)) }
         }
-        if ax.abs() >= need(across) && ax.abs() > 1.6 * ay.abs() { return self.emit_swipe(across, now) }
-        if ly.abs() >= need(vertical) && ly.abs() > 1.6 * lx.abs() { return self.emit_swipe(vertical, now) }
-        None
+        let g = if ax.abs() >= need(across) && ax.abs() > 1.6 * ay.abs() { across }
+            else if ly.abs() >= need(vertical) && ly.abs() > 1.6 * lx.abs() { vertical } else { return None };
+        if !ready(g) { return None }
+        // Far enough. Is it a swipe, or the hand on its way to or from something?
+        let s = self.stroke_of(g);
+        let why = self.everyday(g, &s);
+        self.stroke = Some((g, s, why));
+        if why.is_some() { self.t.swiped = true; return None } // nothing to coach either
+        self.emit_swipe(g, now)
     }
 
     fn is_blocked(&self, g: Gesture, now: f64) -> bool { self.blocked.get(&g).is_some_and(|t| now < *t) }
@@ -1016,6 +1161,7 @@ impl Recognizer {
     fn emit_swipe(&mut self, g: Gesture, now: f64) -> Option<Event> {
         if self.is_blocked(g, now) || self.standard_off(g) { return None }
         self.t.trail.clear();
+        self.t.path.clear();
         (self.t.still_since, self.t.after_swipe, self.t.peak, self.t.swiped) = (None, true, (0.0, 0.0), true);
         self.palm_ready = None;
         self.blocked.insert(opposite(g), now + self.motion.swipe_cooldown); // the hand coming back

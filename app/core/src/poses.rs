@@ -92,6 +92,15 @@ impl Hand {
         let lean = (k.0 - w.0).abs().atan2(w.1 - k.1).to_degrees();
         width / length > 1.1 || lean > 60.0
     }
+    /// How far the palm leans from straight up, in degrees.
+    pub fn lean(&self) -> f32 { let (w, k) = (self.pts[WRIST], self.pts[MIDDLE_MCP]); (k.0 - w.0).abs().atan2(w.1 - k.1).to_degrees() }
+    /// Partly out of the picture, or right by its edge.
+    pub fn at_edge(&self) -> bool { self.pts.iter().any(|p| p.0 < 0.02 * self.aspect || p.0 > 0.98 * self.aspect || p.1 > 0.96) }
+    /// Fingers pointing across the picture, rather than up or at the camera.
+    pub fn sideways(&self) -> bool {
+        let (w, k) = (self.pts[WRIST], self.pts[MIDDLE_MCP]);
+        self.lean() > 60.0 && dist(self.pts[INDEX_MCP], self.pts[PINKY_MCP]) < 1.1 * dist(w, k)
+    }
     /// Every finger curled, if not quite as tightly as a fist.
     pub fn nearly_fist(&self) -> bool {
         let reach = |i: usize| dist(self.pts[i], self.pts[WRIST]);

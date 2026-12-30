@@ -76,6 +76,15 @@ fn face_with(turn: f32, expressions: Vec<f32>) -> Face {
     Face::new(&p, expressions, ASPECT).unwrap()
 }
 fn face(turn: f32) -> Face { face_with(turn, vec![0.0; 52]) }
+/// As recorded at a desk: a hand held out in front looks about 0.7 of the face's height. `face` is larger, so
+/// a hand over it is as far from the camera as the face, touching it.
+fn face_behind(bob: f32) -> Face {
+    let mut f = face(0.0);
+    let c = (0.5 * ASPECT, 0.35);
+    for p in &mut f.pts { *p = (c.0 + 0.7 * (p.0 - 0.5 * ASPECT), c.1 + 0.7 * (p.1 - 0.4) + bob) }
+    f.height *= 0.7;
+    f
+}
 
 /// Plays hands to a controller at 30 fps, acting as the Mac: Hex always hears "hello there".
 struct Player { face: Option<Face>, scene: Scene, c: Controller, now: f64, events: Vec<Event>, log: Vec<Effect>, front: String }
@@ -177,6 +186,7 @@ fn swipes_fire_once_and_ignore_the_return() {
         // Up and down are done with a level hand, palm to the floor.
         let h = if end.0 == 0.5 { LEVEL } else { PALM };
         let mut p = Player::awake();
+        p.face = Some(face_behind(0.0));
         p.hold(0.5, H { x: 0.5, y: 0.5, ..h }); p.slide_as(h, 0.25, (0.5, 0.5), end); p.hold(0.25, H { x: end.0, y: end.1, ..h });
         p.slide_as(h, 0.3, end, (0.5, 0.5)); p.hold(0.3, H { x: 0.5, y: 0.5, ..h });
         assert_eq!(p.main_events().into_iter().filter(|e| !matches!(e, Event::End(_))).collect::<Vec<_>>(), [Event::Do(want)]);
@@ -419,6 +429,7 @@ fn finger_counts_need_an_upright_flat_hand() {
 fn a_swipe_with_four_fingers_is_only_a_swipe() {
     let four = |x: f32| H { x, ..up("imrp") };
     let mut p = Player::awake();
+    p.face = Some(face_behind(0.0));
     p.gone(0.5); p.hold(0.3, four(0.3));
     for k in 1..=8 { p.step(Some(four(0.3 + 0.3 * k as f32 / 8.0))) }
     p.hold(1.0, four(0.6));
@@ -429,6 +440,7 @@ fn a_swipe_with_four_fingers_is_only_a_swipe() {
 fn a_curved_hand_still_swipes() {
     // Sweeping, the hand curls and tilts so it reads as other shapes partway.
     let mut p = Player::awake();
+    p.face = Some(face_behind(0.0));
     p.gone(0.5); p.hold(0.4, at(0.3, 0.6));
     for k in 1..=8 {
         let fingers = if (3..=6).contains(&k) { "im" } else { "timrp" };
@@ -451,9 +463,7 @@ fn swipes_work_while_walking() {
     let mut walk = |p: &mut Player, x: f32| {
         let bob = (12.0 * k as f32 / 30.0).sin();
         k += 1;
-        let mut f = face(0.0);
-        for pt in &mut f.pts { pt.1 += 0.02 * bob }
-        p.face = Some(f);
+        p.face = Some(face_behind(0.02 * bob));
         p.step(Some(H { x, y: 0.6 + 0.03 * bob, ..PALM }));
     };
     for _ in 0..60 { walk(&mut p, 0.3) }
@@ -718,6 +728,7 @@ fn return_only_goes_to_the_app_that_got_the_paste() {
 #[test]
 fn gestures_follow_the_app_in_front() {
     let mut p = Player::awake();
+    p.face = Some(face_behind(0.0));
     configure(&mut p, |c| { c.everywhere.insert(Gesture::SwipeDown, Action::OpenApp(BROWSER.into())); });
     p.hold(0.5, level_at(0.5, 0.5)); p.slide_as(LEVEL, 0.25, (0.5, 0.5), (0.5, 0.8)); p.hold(0.4, level_at(0.5, 0.8));
     assert_eq!(p.log, [Effect::OpenApp(BROWSER.into())]);
