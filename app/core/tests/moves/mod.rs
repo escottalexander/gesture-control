@@ -50,12 +50,25 @@ impl Person {
 
 /// Where the hand is at a moment, on its way from the key before.
 #[derive(Clone, Copy)]
-struct Key { t: f32, at: P, size: f32, bend: [[f32; 3]; 4], thumb: h3::Thumb, /** roll, pitch, yaw */ turn: [f32; 3], seen: bool }
+struct Key { t: f32, at: P, size: f32, bend: [[f32; 3]; 4], thumb: h3::Thumb, /** roll, pitch, yaw */ turn: [f32; 3], seen: bool, /** 1 when it rests on the head and goes where that goes. */ on: f32 }
 
 pub struct Trial { pub kind: &'static str, pub want: Vec<Gesture>, /** When the first wanted sweep began. */ pub onset: f32, pub frames: Vec<Frame>, pub person: Person }
 
 /// A movement being put together.
-struct Script { p: Person, keys: Vec<Key>, t: f32, /** A shape held as it is, turns and all. */ still: Option<Spec> }
+struct Script { p: Person, keys: Vec<Key>, t: f32, /** A shape held as it is, turns and all. */ still: Option<Spec>, /** Where the thumb goes, for the keys that follow. */ thumb: h3::Thumb, /** The head moves about, and a hand resting on it goes along. */ head: Option<Head>, /** The hand rests on the head, from the next key on. */ resting: bool }
+
+/// Someone sitting there for a while: the head sways and shifts, and a hand on it hides the face now and then.
+#[derive(Clone, Copy)]
+struct Head { sway: [f32; 6], /** Share of a face height. */ far: f32, tilt: f32, hides: f32 }
+impl Head {
+    fn any(d: &mut Dice) -> Head { Head { sway: std::array::from_fn(|_| d.between(0.0, 6.28)), far: d.between(0.04, 0.16), tilt: d.between(2.0, 11.0), hides: if d.chance(0.5) { 0.0 } else { d.between(0.001, 0.006) } } }
+    /// How far it has moved, in face heights, and its lean in degrees.
+    fn at(&self, t: f32) -> (P, f32) {
+        let s = |hz: f32, k: usize| (6.283 * hz * t + self.sway[k]).sin();
+        let nod = s(0.9, 4) * s(0.06, 5).max(0.0).powi(3); // nodding along, now and then
+        ((self.far * (0.6 * s(0.043, 0) + 0.4 * s(0.21, 1)), self.far * (0.6 * s(0.037, 2) + 0.25 * s(0.27, 3) + 0.35 * nod)), self.tilt * (0.7 * s(0.031, 1) + 0.3 * s(0.17, 0)))
+    }
+}
 
 const FLAT: [[f32; 3]; 4] = [STRAIGHT; 4];
 const LOOSE: [[f32; 3]; 4] = [[12.0, 16.0, 8.0], [14.0, 18.0, 10.0], [16.0, 20.0, 10.0], [16.0, 20.0, 12.0]];
@@ -64,17 +77,16 @@ const POINTING: [[f32; 3]; 4] = [[8.0, 12.0, 6.0], CURLED, CURLED, CURLED];
 const HALF: [[f32; 3]; 4] = [[10.0, 20.0, 10.0], [30.0, 50.0, 30.0], [55.0, 75.0, 45.0], [65.0, 80.0, 45.0]];
 
 impl Script {
-    fn new(p: Person) -> Script { Script { p, keys: vec![], t: 0.0, still: None } }
+    fn new(p: Person) -> Script { Script { p, keys: vec![], t: 0.0, still: None, thumb: h3::THUMB_OUT, head: None, resting: false } }
     fn spec(bend: [[f32; 3]; 4], thumb: h3::Thumb, turn: [f32; 3]) -> Spec { Spec::new(bend, 0.7, thumb).turned([(0, turn[1]), (1, turn[2]), (2, turn[0])]) }
     fn key(&mut self, after: f32, at: P, size: f32, bend: [[f32; 3]; 4], turn: [f32; 3]) -> &mut Self {
         self.t += after;
-        let thumb = h3::THUMB_OUT;
-        self.keys.push(Key { t: self.t, at, size, bend, thumb, turn, seen: true });
+        self.keys.push(Key { t: self.t, at, size, bend, thumb: self.thumb, turn, seen: true, on: if self.resting { 1.0 } else { 0.0 } });
         self
     }
     /// The hand placed so that a fingertip (or other point) touches a place.
     fn touch(&mut self, after: f32, point: usize, place: P, size: f32, bend: [[f32; 3]; 4], turn: [f32; 3]) -> &mut Self {
-        let (pts, _) = h3::project(&h3::pose(&Script::spec(bend, h3::THUMB_OUT, turn)));
+        let (pts, _) = h3::project(&h3::pose(&Script::spec(bend, self.thumb, turn)));
         let side = self.p.side();
         self.key(after, (place.0 - side * pts[point].0 * size, place.1 - pts[point].1 * size), size, bend, turn)
     }
@@ -88,21 +100,24 @@ impl Script {
         let (mut out, mut t, mut lost, mut drift) = (vec![], 0.0f32, 0, (0.0f32, 0.0f32));
         let mut before: Option<P> = None;
         let sway = (d.between(0.0, 6.0), d.between(0.0, 6.0));
+        let mut hidden = 0;
         while t < self.t {
             let i = self.keys.iter().position(|k| k.t > t).unwrap_or(self.keys.len() - 1).max(1);
             let (a, b) = (&self.keys[i - 1], &self.keys[i]);
             let f = ease(((t - a.t) / (b.t - a.t).max(1e-3)).clamp(0.0, 1.0));
             let mix = |x: f32, y: f32| x + (y - x) * f;
-            let spec = Script::spec(std::array::from_fn(|n| std::array::from_fn(|j| mix(a.bend[n][j], b.bend[n][j]))), a.thumb, std::array::from_fn(|n| mix(a.turn[n], b.turn[n])));
+            let spec = Script::spec(std::array::from_fn(|n| std::array::from_fn(|j| mix(a.bend[n][j], b.bend[n][j]))), if f < 0.5 { a.thumb } else { b.thumb }, std::array::from_fn(|n| mix(a.turn[n], b.turn[n])));
             let spec = self.still.unwrap_or(spec);
             let size = mix(a.size, b.size);
             // Nobody holds perfectly still.
             let at = (mix(a.at.0, b.at.0) + 0.004 * (1.7 * t + sway.0).sin(), mix(a.at.1, b.at.1) + 0.004 * (2.3 * t + sway.1).sin());
+            let at = match self.head { Some(h) => { let (off, lean) = h.at(t); self.along(at, off, lean, mix(a.on, b.on)) } None => at };
             let speed = before.map_or(0.0, |q: P| (at.0 - q.0).hypot(at.1 - q.1) * 30.0 / size);
             before = Some(at);
             let pose = h3::pose(&spec);
             let (pts, depth) = h3::project(&pose);
             let side = self.p.side();
+            if let Some(h) = self.head { if hidden > 0 { hidden -= 1 } else if a.on > 0.5 && d.chance(h.hides) { hidden = d.between(5.0, 120.0) as i32 } }
             // The tracker's own wander, which lasts a few frames, and each point's jitter, worse when blurred.
             drift = (0.8 * drift.0 + 0.006 * d.bell(), 0.8 * drift.1 + 0.006 * d.bell());
             let rough = 0.008 + 0.0028 * speed.min(12.0);
@@ -121,16 +136,25 @@ impl Script {
             }
             let visible = (0..21).filter(|k| (-0.02..1.02).contains(&raw[2 * k]) && (-0.02..1.05).contains(&raw[2 * k + 1])).count();
             let hands = if visible >= 13 && lost == 0 && a.seen { vec![(raw, false)] } else { vec![] };
-            out.push(Frame { t: t as f64, aspect: ASPECT, hands, face: Some(self.face(t, sway)) });
+            out.push(Frame { t: t as f64, aspect: ASPECT, hands, face: if hidden > 0 { None } else { Some(self.face(t, sway)) } });
             t += 1.0 / 30.0 * d.between(0.92, 1.08);
         }
         out
+    }
+    /// A point on the head, once the head has moved and leaned.
+    fn along(&self, at: P, off: P, lean: f32, share: f32) -> P {
+        let (c, h) = (self.p.head, self.p.face);
+        let (s, k) = lean.to_radians().sin_cos();
+        let q = (at.0 - c.0, at.1 - c.1);
+        let to = (c.0 + q.0 * k - q.1 * s + off.0 * h, c.1 + q.0 * s + q.1 * k + off.1 * h);
+        (at.0 + share * (to.0 - at.0), at.1 + share * (to.1 - at.1))
     }
     fn face(&self, t: f32, sway: P) -> (Vec<f32>, Vec<f32>) {
         let (p, h) = (&self.p, self.p.face);
         let c = (p.head.0 + 0.006 * (0.9 * t + sway.0).sin(), p.head.1 + 0.004 * (1.3 * t + sway.1).sin());
         let mut v: Vec<P> = vec![c; 478];
         for (i, x, y) in [(10, 0.0, -0.5), (152, 0.0, 0.5), (234, -0.38, 0.0), (454, 0.38, 0.0), (33, -0.2, -0.12), (263, 0.2, -0.12), (1, 0.0, 0.06)] { v[i] = (c.0 + x * h, c.1 + y * h) }
+        if let Some(head) = self.head { let (off, lean) = head.at(t); for q in &mut v { *q = self.along(*q, off, lean, 1.0) } }
         (v.iter().flat_map(|q| [1.0 - q.0 / ASPECT, q.1]).collect(), vec![0.0; 52])
     }
 }
@@ -206,7 +230,7 @@ pub fn everyday(p: Person, kind: &'static str, d: &mut Dice) -> Trial {
         "scratching the face" => {
             // Fingertips on the cheek or jaw, a few quick short strokes.
             let spot = (d.between(0.15, 0.42), d.between(-0.1, 0.42));
-            let turn = [-d.between(0.0, 75.0), d.between(-40.0, 10.0), d.between(-60.0, 30.0)];
+            let turn = [d.between(0.0, 75.0), d.between(-40.0, 10.0), d.between(-60.0, 30.0)];
             let bend = if d.chance(0.6) { HOOKED } else { LOOSE };
             s.start_below(home, LOOSE, [0.0, -30.0, 0.0]);
             s.touch(up, 12, p.on_face(spot.0, spot.1), fs, bend, turn);
@@ -217,34 +241,34 @@ pub fn everyday(p: Person, kind: &'static str, d: &mut Dice) -> Trial {
             }
         }
         "scratching the nose" => {
-            let turn = [-d.between(20.0, 70.0), d.between(-40.0, 0.0), d.between(-40.0, 40.0)];
+            let turn = [d.between(20.0, 70.0), d.between(-40.0, 0.0), d.between(-40.0, 40.0)];
             s.start_below(home, LOOSE, [0.0, -30.0, 0.0]);
             s.touch(up, 8, p.on_face(0.02, 0.08), fs, HALF, turn);
             for k in 0..(3 + d.between(0.0, 5.0) as i32) { s.touch(d.between(0.1, 0.18), 8, p.on_face(if k % 2 == 0 { 0.08 } else { -0.04 }, 0.08), fs, HALF, turn); }
         }
         "brushing hair back" => {
             // Open fingers from the forehead over the top of the head.
-            let turn = [-d.between(0.0, 65.0), d.between(-15.0, 30.0), d.between(-40.0, 30.0)];
+            let turn = [d.between(0.0, 65.0), d.between(-15.0, 30.0), d.between(-40.0, 30.0)];
             s.start_below(home, LOOSE, [0.0, -20.0, 0.0]);
             for n in 0..(1 + d.between(0.0, 2.5) as i32) {
                 s.touch(if n == 0 { up } else { d.between(0.25, 0.4) }, 12, p.on_face(d.between(-0.1, 0.2), -0.42), fs, LOOSE, turn);
                 s.hold(d.between(0.0, 0.12));
-                s.touch(d.between(0.25, 0.6), 12, p.on_face(d.between(0.3, 0.7), -d.between(0.75, 1.0)), fs * 0.92, LOOSE, [turn[0] - 25.0, 20.0, turn[2]]);
+                s.touch(d.between(0.25, 0.6), 12, p.on_face(d.between(0.3, 0.7), -d.between(0.75, 1.0)), fs * 0.92, LOOSE, [turn[0] + 25.0, 20.0, turn[2]]);
             }
         }
         "brushing hair aside" => {
             // Sweeping a fringe across the forehead, or hair away from the cheek and over the shoulder.
-            let turn = [-d.between(-10.0, 60.0), d.between(-20.0, 10.0), d.between(-45.0, 30.0)];
+            let turn = [d.between(-10.0, 60.0), d.between(-20.0, 10.0), d.between(-45.0, 30.0)];
             let y = d.between(-0.5, 0.2);
             s.start_below(home, LOOSE, [0.0, -20.0, 0.0]);
             for n in 0..(1 + d.between(0.0, 2.5) as i32) {
                 s.touch(if n == 0 { up } else { d.between(0.2, 0.4) }, 12, p.on_face(d.between(-0.35, -0.05), y), fs, LOOSE, turn);
                 s.hold(d.between(0.0, 0.1));
-                s.touch(d.between(0.2, 0.5), 12, p.on_face(d.between(0.5, 1.0), y + d.between(-0.1, 0.35)), fs, LOOSE, [turn[0] - 30.0, turn[1], turn[2] - 20.0]);
+                s.touch(d.between(0.2, 0.5), 12, p.on_face(d.between(0.5, 1.0), y + d.between(-0.1, 0.35)), fs, LOOSE, [turn[0] + 30.0, turn[1], turn[2] - 20.0]);
             }
         }
         "adjusting glasses" => {
-            let turn = [-d.between(0.0, 50.0), d.between(-30.0, 5.0), d.between(-60.0, 10.0)];
+            let turn = [d.between(0.0, 50.0), d.between(-30.0, 5.0), d.between(-60.0, 10.0)];
             let bend = if d.chance(0.5) { HALF } else { HOOKED };
             let spot = if d.chance(0.5) { (0.02, -0.08) } else { (0.36, -0.12) };
             s.start_below(home, LOOSE, [0.0, -30.0, 0.0]);
@@ -253,7 +277,7 @@ pub fn everyday(p: Person, kind: &'static str, d: &mut Dice) -> Trial {
         }
         "wiping the face" => {
             // An open palm down or across the face, or wiping an eye.
-            let turn = [-d.between(0.0, 50.0), d.between(-20.0, 15.0), d.between(-30.0, 30.0)];
+            let turn = [d.between(0.0, 50.0), d.between(-20.0, 15.0), d.between(-30.0, 30.0)];
             s.start_below(home, LOOSE, [0.0, -20.0, 0.0]);
             if d.chance(0.5) {
                 s.touch(up, 12, p.on_face(0.0, -0.4), fs, LOOSE, turn).hold(d.between(0.0, 0.2));
@@ -265,7 +289,7 @@ pub fn everyday(p: Person, kind: &'static str, d: &mut Dice) -> Trial {
             }
         }
         "resting the chin" => {
-            let turn = [-d.between(0.0, 40.0), d.between(-15.0, 15.0), d.between(-60.0, 30.0)];
+            let turn = [d.between(0.0, 40.0), d.between(-15.0, 15.0), d.between(-60.0, 30.0)];
             let bend = if d.chance(0.4) { CURLED_ALL } else { HOOKED };
             s.start_below(home, LOOSE, [0.0, -20.0, 0.0]);
             s.touch(up, 9, p.on_face(d.between(0.0, 0.3), 0.5), fs, bend, turn).hold(d.between(0.8, 2.0));
@@ -288,7 +312,7 @@ pub fn everyday(p: Person, kind: &'static str, d: &mut Dice) -> Trial {
             s.key(d.between(0.35, 0.7), (x, 0.8), fs * 1.15, HOOKED, grip);
         }
         "touching the ear" => {
-            let turn = [-d.between(0.0, 25.0), d.between(-20.0, 10.0), -d.between(20.0, 70.0)];
+            let turn = [d.between(0.0, 25.0), d.between(-20.0, 10.0), -d.between(20.0, 70.0)];
             let bend = if d.chance(0.5) { HALF } else { LOOSE };
             s.start_below(home, LOOSE, [0.0, -20.0, 0.0]);
             s.touch(up, 8, p.on_face(0.42, 0.0), fs, bend, turn).hold(d.between(0.1, 0.5));
@@ -347,8 +371,159 @@ pub fn held(p: Person, spec: Spec, at_chin: bool, seconds: f32, d: &mut Dice) ->
     let (pts, _) = h3::project(&h3::pose(&spec));
     let at = if at_chin { let c = p.on_face(0.02, 0.5); (c.0 - p.side() * pts[8].0 * size, c.1 - pts[8].1 * size) } else { (p.head.0 + p.side() * 0.7 * p.face, 0.62) };
     s.still = Some(spec);
-    s.keys.push(Key { t: 0.0, at, size, bend: spec.fingers, thumb: spec.thumb, turn: [0.0; 3], seen: true });
+    s.keys.push(Key { t: 0.0, at, size, bend: spec.fingers, thumb: spec.thumb, turn: [0.0; 3], seen: true, on: 0.0 });
     s.t = 0.0;
     s.hold(seconds);
     s.frames(d)
+}
+
+/// Ways to rest your chin or face on a hand, most of them with a finger or more out.
+pub const RESTS: [&str; 9] = ["finger up the cheek", "chin on fist, finger out", "finger over the lips", "two fingers up the cheek", "chin in thumb and finger",
+    "cheek in the palm", "chin on curled fingers", "finger at the temple", "thumb up the jaw"];
+const TWO_OUT: [[f32; 3]; 4] = [[8.0, 12.0, 6.0], [10.0, 14.0, 8.0], CURLED, CURLED];
+/// Where a finger's tip is: index 8, middle 12. 6 and 10 are their middle joints, 4 the thumb's tip.
+struct Rest { point: usize, at: P, bend: [[f32; 3]; 4], thumb: h3::Thumb, turn: [f32; 3] }
+
+/// One way of doing it. The forearm comes up from the side of the hand used, so the fingers lean in over the face.
+fn a_rest(kind: &str, d: &mut Dice) -> Rest {
+    let out = |d: &mut Dice| -> [f32; 3] { [d.between(2.0, 22.0), d.between(4.0, 38.0), d.between(2.0, 22.0)] };
+    let across = h3::THUMB_ACROSS;
+    let loosely = |d: &mut Dice, mut b: [[f32; 3]; 4]| { let k = d.between(0.72, 1.0); for f in &mut b { if f[0] > 50.0 { *f = f.map(|v| v * k) } } b };
+    let one = |d: &mut Dice| { let b = [out(d), CURLED, CURLED, CURLED]; loosely(d, b) };
+    match kind {
+        "finger up the cheek" => Rest { point: 8, at: (d.between(0.2, 0.46), d.between(-0.15, 0.25)), bend: one(d), thumb: if d.chance(0.5) { h3::THUMB_OUT } else { across }, turn: [d.between(-12.0, 30.0), d.between(-25.0, 25.0), d.between(-50.0, 60.0)] },
+        "chin on fist, finger out" => Rest { point: 10, at: (d.between(-0.08, 0.2), d.between(0.46, 0.58)), bend: one(d), thumb: across, turn: [d.between(-10.0, 110.0), d.between(-50.0, 20.0), d.between(-40.0, 60.0)] },
+        "finger over the lips" => Rest { point: 8, at: (d.between(-0.06, 0.12), d.between(0.12, 0.34)), bend: one(d), thumb: if d.chance(0.6) { h3::THUMB_OUT } else { across }, turn: [d.between(0.0, 60.0), d.between(-30.0, 15.0), d.between(-40.0, 50.0)] },
+        "two fingers up the cheek" => Rest { point: 12, at: (d.between(0.2, 0.46), d.between(-0.2, 0.2)), bend: { let mut b = TWO_OUT; b[0] = out(d); loosely(d, b) }, thumb: h3::THUMB_OUT, turn: [d.between(-12.0, 30.0), d.between(-25.0, 20.0), d.between(-50.0, 50.0)] },
+        "chin in thumb and finger" => Rest { point: 8, at: (d.between(-0.1, 0.06), d.between(0.36, 0.54)), bend: { let k = d.between(0.0, 1.0); [[40.0, 60.0, 40.0], [30.0 + 50.0 * k, 40.0 + 50.0 * k, 30.0], [35.0 + 50.0 * k, 45.0 + 50.0 * k, 30.0], [40.0 + 45.0 * k, 45.0 + 50.0 * k, 30.0]] },
+            thumb: h3::Thumb::On(0, 3, [-d.between(0.0, 0.3), 0.0, 0.02]), turn: [d.between(0.0, 45.0), d.between(-30.0, 10.0), d.between(-60.0, 30.0)] },
+        "cheek in the palm" => Rest { point: 9, at: (d.between(0.2, 0.42), d.between(0.05, 0.35)), bend: if d.chance(0.5) { LOOSE } else { FLAT }, thumb: h3::THUMB_OUT, turn: [d.between(-15.0, 30.0), d.between(-25.0, 15.0), d.between(-70.0, 70.0)] },
+        "chin on curled fingers" => Rest { point: 10, at: (d.between(-0.05, 0.25), d.between(0.45, 0.56)), bend: if d.chance(0.5) { CURLED_ALL } else { HOOKED }, thumb: if d.chance(0.5) { h3::THUMB_OUT } else { across }, turn: [d.between(0.0, 60.0), d.between(-30.0, 15.0), d.between(-60.0, 60.0)] },
+        "finger at the temple" => Rest { point: 8, at: (d.between(0.3, 0.44), d.between(-0.42, -0.15)), bend: one(d), thumb: if d.chance(0.6) { h3::THUMB_OUT } else { across }, turn: [d.between(-10.0, 45.0), d.between(-25.0, 25.0), d.between(-60.0, 40.0)] },
+        // A fist at the jaw with the thumb up along it.
+        _ => Rest { point: 4, at: (d.between(0.15, 0.4), d.between(0.1, 0.35)), bend: CURLED_ALL, thumb: h3::Thumb::Point([d.between(-0.6, -0.1), 1.0, 0.15], 5.0, 5.0), turn: [d.between(-15.0, 30.0), d.between(-20.0, 20.0), d.between(-60.0, 40.0)] },
+    }
+}
+
+/// Resting for `seconds`, the way people do: settling, fidgeting with the finger, taking the hand off for a moment
+/// and putting it back, while the head sways and the hand goes along.
+pub fn resting(p: Person, kind: &'static str, seconds: f32, d: &mut Dice) -> Trial {
+    let mut s = Script::new(p);
+    s.head = Some(Head::any(d));
+    let side = p.side();
+    let home = p.head.0 + side * d.between(0.2, 1.6) * p.face;
+    let size = p.face_size() * d.between(0.92, 1.06);
+    s.start_below(home, LOOSE, [0.0, -30.0, 0.0]);
+    let mut rest = a_rest(kind, d);
+    let put = |s: &mut Script, r: &Rest, after: f32| { s.thumb = r.thumb; s.resting = true; s.touch(after, r.point, s.p.on_face(r.at.0, r.at.1), size, r.bend, r.turn); };
+    put(&mut s, &rest, d.between(0.35, 0.8));
+    while s.t < seconds {
+        s.hold(d.between(1.5, 14.0));
+        match d.between(0.0, 10.0) {
+            // The finger lifts or taps.
+            x if x < 3.5 => for _ in 0..(1 + d.between(0.0, 3.0) as i32) {
+                let was = rest.bend[0];
+                rest.bend[0] = [d.between(0.0, 45.0), d.between(4.0, 50.0), d.between(2.0, 25.0)];
+                // The hand stays; only the finger moves.
+                let k = *s.keys.last().unwrap();
+                let (after, bend) = (d.between(0.15, 0.4), rest.bend);
+                s.key(after, k.at, k.size, bend, k.turn).hold(d.between(0.1, 1.5));
+                if d.chance(0.6) { rest.bend[0] = was; let (after, bend) = (d.between(0.15, 0.4), rest.bend); s.key(after, k.at, k.size, bend, k.turn); }
+            },
+            // Settles a little differently.
+            x if x < 6.5 => {
+                rest.at = (rest.at.0 + d.between(-0.07, 0.07), rest.at.1 + d.between(-0.07, 0.07));
+                for (k, far) in [10.0, 8.0, 12.0].into_iter().enumerate() { rest.turn[k] += d.between(-far, far) }
+                put(&mut s, &rest, d.between(0.25, 0.7));
+            }
+            // Another way of resting.
+            x if x < 7.5 => { rest = a_rest(kind, d); put(&mut s, &rest, d.between(0.4, 0.9)) }
+            // Off for a moment, and back.
+            _ => {
+                s.resting = false;
+                let (bend, turn) = (rest.bend, rest.turn);
+                if d.chance(0.6) { let near = p.on_face(rest.at.0 + d.between(0.1, 0.5), rest.at.1 + d.between(0.15, 0.6)); s.touch(d.between(0.25, 0.6), rest.point, near, size * 1.04, bend, turn); s.hold(d.between(0.0, 0.8)); }
+                else { let x = home; s.leave_below(d.between(0.35, 0.7), x); s.start_below(home, LOOSE, [0.0, -30.0, 0.0]); }
+                put(&mut s, &rest, d.between(0.3, 0.8));
+            }
+        }
+    }
+    s.resting = false;
+    s.thumb = h3::THUMB_OUT;
+    s.hold(0.1).leave_below(d.between(0.35, 0.7), home);
+    let frames = s.frames(d);
+    Trial { kind, want: vec![], onset: 0.0, frames, person: p }
+}
+
+/// The real thing: what `resting` must not get in the way of.
+pub const REAL: [&str; 6] = ["scrolling up", "scrolling down", "a long scroll", "moving the cursor", "finger on chin", "two fingers up"];
+
+/// Where a hand is held to be seen by the camera: beside the face, as recorded, or in front of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Place { Beside, Close, InFront }
+impl Place {
+    fn at(self, p: &Person, d: &mut Dice) -> P {
+        let (x, y) = match self { Place::Beside => (d.between(0.95, 1.6), d.between(0.2, 1.1)), Place::Close => (d.between(0.55, 0.95), d.between(0.2, 1.0)), Place::InFront => (d.between(-0.3, 0.5), d.between(0.3, 1.0)) };
+        let at = p.on_face(x, y);
+        (at.0, at.1.min(0.8))
+    }
+}
+
+/// One go at a real gesture, held out in the air (or on the chin) the way it's meant to be done.
+pub fn real(p: Person, kind: &'static str, place: Place, d: &mut Dice) -> Trial {
+    let mut s = Script::new(p);
+    s.head = Some(Head { hides: 0.0, ..Head::any(d) });
+    let size = p.near_size();
+    let at = place.at(&p, d);
+    let below = at.0 + p.side() * d.between(-0.1, 0.4) * p.face;
+    let onset;
+    match kind {
+        "scrolling up" | "scrolling down" | "a long scroll" => {
+            // A finger out, angled to the side. At the screen: bent forward at the knuckle. Up: raised. Down: the
+            // whole hand tips over with it. The leans come out as recorded: about 0, -0.7 and +0.9.
+            s.thumb = h3::THUMB_ACROSS;
+            let (roll, yaw) = (d.between(0.0, 18.0), d.between(-60.0, -38.0));
+            let point = |knuckle: f32| [[knuckle, 12.0, 6.0], CURLED, CURLED, CURLED];
+            let (still, tilted) = if kind == "scrolling up" { ((point(d.between(62.0, 78.0)), 12.0), (point(d.between(5.0, 35.0)), d.between(0.0, 20.0))) }
+                else { ((point(d.between(62.0, 78.0)), 12.0), (point(d.between(88.0, 100.0)), d.between(28.0, 45.0))) };
+            s.start_below(below, still.0, [roll, 0.0, yaw]);
+            if d.chance(0.5) { s.key(d.between(0.4, 0.7), at, size, still.0, [roll, still.1, yaw]).hold(d.between(0.3, 0.8)); onset = s.t; s.key(d.between(0.2, 0.4), at, size, tilted.0, [roll, tilted.1, yaw]); }
+            // Or raised already tilted.
+            else { s.key(d.between(0.4, 0.7), at, size, tilted.0, [roll, tilted.1, yaw]); onset = s.t }
+            // Leaning in or back takes the arm along, too.
+            if kind == "a long scroll" { s.keys.iter_mut().for_each(|k| k.on = 0.0); let share = d.between(0.0, 0.7); s.keys.last_mut().unwrap().on = share; s.hold(d.between(8.0, 15.0)); s.keys.last_mut().unwrap().on = share }
+            s.hold(d.between(1.0, 2.5));
+        }
+        "moving the cursor" => {
+            let ring = h3::pinch();
+            s.start_below(below, LOOSE, [0.0, -25.0, -20.0]);
+            s.key(d.between(0.4, 0.7), at, size, LOOSE, [0.0, -8.0, -25.0]);
+            s.thumb = ring.thumb;
+            s.key(0.2, at, size, ring.fingers, [0.0, -8.0, -25.0]).hold(d.between(0.2, 0.4));
+            onset = s.t;
+            // Around the screen, and across the face.
+            for x in [d.between(-1.4, -0.7), d.between(-0.2, 0.5), d.between(-0.9, 0.0)] { let to = (at.0 + p.side() * x * p.face, at.1 + d.between(-0.35, 0.15) * p.face); s.key(d.between(0.5, 1.1), to, size, ring.fingers, [0.0, -8.0, -25.0]).hold(d.between(0.0, 0.3)); }
+        }
+        "finger on chin" => {
+            s.thumb = h3::THUMB_ACROSS;
+            let turn = [d.between(5.0, 40.0), d.between(-25.0, 5.0), d.between(-30.0, 30.0)];
+            s.start_below(below, POINTING, [turn[0], -40.0, turn[2]]);
+            s.resting = true;
+            s.touch(d.between(0.35, 0.7), 8, p.on_face(d.between(-0.06, 0.1), d.between(0.44, 0.56)), p.face_size(), POINTING, turn);
+            onset = s.t;
+            s.hold(d.between(2.0, 5.0));
+            s.resting = false;
+        }
+        _ => {
+            s.thumb = h3::Thumb::On(2, 2, [-0.04, 0.02, 0.09]);
+            let turn = [d.between(-5.0, 12.0), -d.between(0.0, 18.0), d.between(-15.0, 15.0)];
+            s.start_below(below, TWO_OUT, [0.0, -30.0, 0.0]);
+            s.key(d.between(0.4, 0.7), at, size, TWO_OUT, turn);
+            onset = s.t;
+            s.hold(d.between(1.0, 1.6));
+        }
+    }
+    s.hold(0.1).leave_below(d.between(0.35, 0.7), below);
+    let frames = s.frames(d);
+    Trial { kind, want: vec![], onset, frames, person: p }
 }

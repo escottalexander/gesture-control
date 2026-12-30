@@ -81,7 +81,7 @@ impl Editor {
                 .child(div().w(px(130.0)).text_sm().text_color(muted).child(format!("Standard: {was} of {of}")))
                 .child(div().w(px(110.0)).text_sm().font_weight(FontWeight::MEDIUM).child(format!("Yours: {is} of {of}"))).into_any_element());
             let scores: Vec<AnyElement> = [score("Your swipes that counted", s.caught, n.caught, s.swipes),
-                score("Everyday movements taken for a swipe", s.fooled, n.fooled, s.everyday)].into_iter().flatten().collect();
+                score("Everyday movements taken for a gesture", s.fooled, n.fooled, s.everyday)].into_iter().flatten().collect();
             let last = engine.last.and_then(|(e, at)| match e { Event::Do(g) if at.elapsed().as_secs() < 4 => Some(config.gesture_name(g)), _ => None });
             let again = div().flex().flex_wrap().gap_1().children(f.steps().iter().enumerate().map(|(i, a)| {
                 let recorded = f.count_of(*a) > 0;
@@ -117,9 +117,12 @@ impl Editor {
             .child(line("Your gestures", format!("{}. Swipes three times each, the rest twice.", named(false))))
             .child(line("Not gestures", format!("{}. These teach it what to leave alone.", named(true))))
             .child(line("What is kept", "A few numbers, such as how far and how fast you swipe, in this app's settings on this computer. No pictures, and not the recorded movements either. You can redo or reset it any time under Tuning.".into()))
+            .when(steps.contains(&fit::REST), |d| d.child(line("Only one thing to add?", "If resting your chin on your hand sets something off, record just that. It takes about 20 seconds, and everything you fitted before stays.".into())))
             .child(line("How it goes", "It takes about two minutes. Beeps tell you when, so you can look at your hands. If one goes wrong, it says why and asks for that one again. While it runs, gestures do nothing.".into()))
             .child(div().flex().items_center().gap_3()
                 .child(Button::new("fit-start").primary().label("Start").disabled(!ready || steps.is_empty()).on_click(cx.listener(|me, _, _, cx| me.engine.update(cx, |e, cx| e.start_fitting(cx)))))
+                .when(steps.contains(&fit::REST), |d| d.child(Button::new("fit-rest").outline().label("Only rest your chin").disabled(!ready)
+                    .on_click(cx.listener(|me, _, _, cx| me.engine.update(cx, |e, cx| e.start_fitting_just(fit::REST, cx))))))
                 .when(!ready, |d| d.child(div().text_sm().text_color(muted).child("Turn on the camera first (on the right).")))))
             .into_any_element()
     }

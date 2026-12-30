@@ -330,7 +330,7 @@ fn tools() -> Vec<Value> {
              json!({"name": {"type": "string"}, "parts": {"type": "string", "enum": ["one-hand", "two-hands", "face", "hand-and-face"]},
                     "kind": {"type": "string", "enum": ["hold", "move"], "description": "hold: a shape held still. move: a movement."},
                     "replaces": gesture, "action": action}), &["name", "parts", "kind"]),
-        tool("fit_to_person", "Fits the limits of the basic gestures to the person: they do each swipe three times, a few everyday movements that shouldn't count, then the other gestures, about two minutes in all, following beeps and the floating panel. Use it when gestures are hard to do or ordinary movements set them off. Tell the person first. Returns after at most 4 minutes; nothing changes until keep_fit.", json!({}), &[]),
+        tool("fit_to_person", "Fits the limits of the basic gestures to the person: they do each swipe three times, a few everyday movements that shouldn't count, then the other gestures, about two minutes in all, following beeps and the floating panel. Use it when gestures are hard to do or ordinary movements set them off. Tell the person first. Returns after at most 4 minutes; nothing changes until keep_fit. With only=\"resting\" they just rest their chin or cheek on a hand twice, about 20 seconds, for when that sets something off; everything fitted before stays.", json!({"only": {"type": "string", "enum": ["resting"]}}), &[]),
         tool("get_fit", "The limits fitted to the person, any waiting to be kept, and how far a recording has got.", json!({}), &[]),
         tool("keep_fit", "Keeps the limits just fitted.", json!({}), &[]),
         tool("reset_fit", "Throws away fitted limits, kept or waiting, and goes back to the standard ones.", json!({}), &[]),
@@ -665,10 +665,11 @@ fn call(name: &str, args: &Value, jobs: &Jobs) -> Answer {
             if result.get("still_recording").is_some() { Ok(result) } else { on_main(jobs, |e, _| draft_json(e, false)) }
         }
         "fit_to_person" => {
-            on_main(jobs, |e, cx| {
+            let resting = match opt(args, "only").as_deref() { None => false, Some("resting") => true, Some(o) => return Err(format!("\"only\" can be resting, not \"{o}\"")) };
+            on_main(jobs, move |e, cx| {
                 if e.camera != CameraState::On { return Err(format!("The camera is {}", camera(e))) }
                 if matches!(e.mode, Mode::Create(_) | Mode::Fit(_)) { return Err("Something is already being recorded".to_string()) }
-                e.start_fitting(cx);
+                if resting { e.start_fitting_just(gesture_core::fit::REST, cx) } else { e.start_fitting(cx) }
                 Ok(())
             })??;
             let until = Instant::now() + Duration::from_secs(240);

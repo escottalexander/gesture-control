@@ -261,6 +261,10 @@ impl Face {
         (height > 0.01).then_some(Face { pts, expressions, aspect, height })
     }
     pub fn nose(&self) -> Point { self.pts[NOSE] }
+    pub fn head(&self) -> Head {
+        let (a, b) = (self.pts[FOREHEAD], self.pts[CHIN]);
+        Head { middle: ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0), up: ((a.0 - b.0) / self.height, (a.1 - b.1) / self.height), height: self.height }
+    }
     /// Each outline, and whether an expression is moving it, so a raised eyebrow or a smile stands out.
     pub fn outlines(&self) -> Vec<(&'static [usize], bool)> {
         let strong = |ids: &[usize]| ids.iter().any(|&i| self.expressions.get(i).is_some_and(|v| *v > SHOWING));
@@ -281,6 +285,21 @@ impl Face {
         let (mut a, mut b) = (self.pts[EYES.0], self.pts[EYES.1]);
         if a.0 > b.0 { std::mem::swap(&mut a, &mut b) }
         (b.1 - a.1).atan2(b.0 - a.0)
+    }
+}
+
+/// Where the head is and how it leans, for telling whether a hand rests on it.
+#[derive(Clone, Copy, Debug)]
+pub struct Head { pub middle: Point, /** From chin to forehead, one long. */ pub up: Point, pub height: f32 }
+impl Head {
+    /// Some part of the hand is over the head, or within `room` of it, in face heights. It may still be held out
+    /// in front of it. The head is rounder at the temples and jaw than the face's outline, and has ears.
+    pub fn meets(&self, h: &Hand, room: f32) -> bool {
+        h.pts.iter().any(|p| {
+            let q = ((p.0 - self.middle.0) / self.height, (p.1 - self.middle.1) / self.height);
+            let (along, across) = (q.0 * self.up.0 + q.1 * self.up.1, q.0 * self.up.1 - q.1 * self.up.0);
+            (along / (0.5 + room)).abs().powi(3) + (across / (0.4 + room)).abs().powi(3) < 1.0
+        })
     }
 }
 

@@ -1,7 +1,7 @@
 //! Fits the limits to one person: they do each gesture a few times and some everyday movements, and the
 //! limits move to where theirs differ. The recordings are hand positions, held only until the result
 //! is worked out. What is kept is `Fit`: a few numbers.
-use crate::config::{Config, Gesture};
+use crate::config::{Config, Gesture, ScrollWith};
 use crate::controller::{Sound, State, View, capital};
 use crate::custom::Snap;
 use crate::demo::{self, Basic, Demo};
@@ -30,6 +30,10 @@ pub struct Fit {
     /// How large your hand looks, as a share of your face, once it's held out rather than touching your face.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub in_front: Option<f32>,
+    /// How large it looks, as a share of your face, at most, while your chin or cheek rests on it.
+    /// 0 never takes a hand for resting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resting: Option<f32>,
     /// How near your little finger comes to the pinch to click, in hand sizes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub touch: Option<f32>,
@@ -42,12 +46,17 @@ impl Fit {
 }
 
 /// Everyday movements to do, so the limits also know what isn't a gesture.
-pub const EVERYDAY: [(&str, &str); 4] = [
+pub const EVERYDAY: [(&str, &str); 5] = [
     ("Scratch your face", "Scratch your cheek or nose, then lower your hand."),
     ("Brush your hair", "Brush your hair back or aside once or twice, or wipe your forehead."),
     ("Reach for a drink", "Reach for a mug or anything beside you, bring it to your mouth and put it back."),
     ("Talk with your hands", "Move your hands as you do when you explain something."),
+    ("Rest your chin", "Rest your chin or cheek on your hand the way you do when you read, with a finger out if that's how you do it. Stay like that and move your head a little."),
 ];
+/// Resting on your hand, among the everyday movements.
+pub const REST: Ask = Ask::Everyday(4);
+/// The usual limit for how large a hand on the face looks, and how far a fitted one may go.
+const RESTING: (f32, f32, f32) = (crate::recognizer::ON_FACE, 0.5, 0.66);
 
 /// One thing to do.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -61,7 +70,9 @@ const HELD: [Gesture; 4] = [Gesture::Chin, Gesture::ThumbsUp, Gesture::ThumbsDow
 pub fn steps(config: &Config) -> Vec<Ask> {
     let on = |g: &Gesture| { let t = config.tweak(*g); !t.off && !t.only_mine && !config.is_control(*g) };
     let mut v: Vec<Ask> = SWIPES.into_iter().filter(on).map(Ask::Swipe).collect();
-    if !v.is_empty() { v.extend((0..EVERYDAY.len()).map(Ask::Everyday)) }
+    if !v.is_empty() { v.extend((0..EVERYDAY.len()).map(Ask::Everyday).filter(|a| *a != REST)) }
+    // A resting hand can look like pointing, pinching or a count, not only like a swipe.
+    if !v.is_empty() || config.controls.scroll_with != ScrollWith::Off || config.controls.cursor.is_none() { v.push(REST) }
     if config.controls.cursor.is_none() {
         v.push(Ask::Pinch);
         if config.click_finger == crate::config::ClickFinger::Touch { v.push(Ask::Click) }
@@ -91,7 +102,7 @@ impl Ask {
         }
     }
     /// How many good ones are needed.
-    pub fn tries(self) -> usize { match self { Ask::Swipe(_) => 3, Ask::Everyday(_) => 1, _ => 2 } }
+    pub fn tries(self) -> usize { match self { Ask::Swipe(_) => 3, REST => 2, Ask::Everyday(_) => 1, _ => 2 } }
     pub fn is_gesture(self) -> bool { !matches!(self, Ask::Everyday(_)) }
     /// The longest one go lasts, in seconds. Swipes end sooner, once seen.
     fn seconds(self) -> f64 { match self { Ask::Swipe(_) => 3.0, Ask::Everyday(_) => 5.0, Ask::Click => 2.5, _ => 1.4 } }
@@ -148,6 +159,12 @@ impl Fitting {
         let steps = steps(config);
         let phase = if steps.is_empty() { Phase::Done } else { Phase::Ready };
         Fitting { config: config.clone(), steps, step: 0, phase, until: None, ticks: 0, first: true, clip: vec![], goes: vec![], failed: 0, gave_up: None, problem: None, seen_at: None, only: false, probe: None }
+    }
+    /// Only this one thing. Everything recorded before stays as it is.
+    pub fn just(config: &Config, ask: Ask) -> Fitting {
+        let mut f = Fitting::new(config);
+        if let Some(i) = f.steps.iter().position(|a| *a == ask) { f.redo(i) }
+        f
     }
     pub fn done(&self) -> bool { self.phase == Phase::Done }
     /// The next go is the first at this step, so it's counted down.
@@ -254,6 +271,11 @@ impl Fitting {
                 if s.open < 0.5 && upright { return Err("Your hand looked closed. Keep it open while you swipe".into()) }
                 Ok(s)
             }
+            REST => {
+                if !clip.iter().any(|s| s.scene.face.is_some()) { return Err("I couldn't see your face. Look at the screen".into()) }
+                if on_face(clip).len() * 3 < clip.len() { return Err("I didn't see your hand at your face. Rest your chin or cheek on it, where the camera sees both".into()) }
+                Ok(Stroke::default())
+            }
             Ask::Everyday(_) => if share < 0.15 { Err("Your hand never came into view. Do it where the camera can see you".into()) } else { Ok(Stroke::default()) },
             Ask::Pinch | Ask::Click | Ask::Held(_) => {
                 if share < 0.5 { return Err("I couldn't see your hand for most of that. Keep it inside the picture".into()) }
@@ -353,6 +375,10 @@ fn measure(ask: Ask, clip: &[Snap]) -> Option<f32> {
         _ => v[v.len() * 7 / 10],
     })
 }
+/// How large the hand looks beside the face, for every moment it touches it.
+fn on_face(clip: &[Snap]) -> Vec<f32> {
+    clip.iter().filter_map(|s| { let (h, f) = (s.scene.hand.as_ref()?, s.scene.face.as_ref()?.head()); f.meets(h, crate::recognizer::ROOM).then(|| h.scale / f.height) }).collect()
+}
 /// Whether a measurement could be that gesture at all, however loosely.
 fn reachable(ask: Ask, m: f32) -> bool {
     match ask {
@@ -391,6 +417,8 @@ fn score(config: &Config, fit: &Fit, goes: &[Go]) -> Score {
         let did = replay(config, fit, &g.clip);
         match g.ask {
             Ask::Swipe(want) => { s.swipes += 1; s.caught += did.contains(&Event::Do(want)) as usize }
+            // A finger on the chin is a gesture of its own, and near enough to this that it may count.
+            REST => { s.everyday += 1; s.fooled += did.iter().any(|e| matches!(e, Event::Scroll(_) | Event::Grab | Event::Click(_) | Event::RightClick) || matches!(e, Event::Do(g) if *g != Gesture::Chin)) as usize }
             Ask::Everyday(_) => { s.everyday += 1; s.fooled += did.iter().any(|e| matches!(e, Event::Do(g) if g.is_swipe())) as usize }
             _ => {}
         }
@@ -432,6 +460,16 @@ fn outcome(config: &Config, goes: &[Go]) -> Outcome {
         fit.in_front = Some(at_face.unwrap_or(m.swipe_in_front).min(ceiling.max(0.45)).clamp(0.4, 0.95));
     }
 
+    // And resting on it: most of what was seen of that has to stay below the limit.
+    let mut resting: Vec<f32> = goes.iter().filter(|x| x.ask == REST).flat_map(|x| on_face(&x.clip)).collect();
+    resting.sort_by(f32::total_cmp);
+    if !resting.is_empty() {
+        // Your swipes are held out in front, so never as far as that.
+        let ceiling = sizes.first().map_or(RESTING.2, |s| 0.95 * s);
+        fit.resting = Some((1.05 * resting[resting.len() * 9 / 10]).min(ceiling).clamp(RESTING.1, RESTING.2));
+    }
+    let resting = fit.resting;
+
     let mut best = score(config, &fit, goes);
     // Where everyday movements still pass for swipes, ask for more, as long as every recorded swipe still counts.
     for _ in 0..6 {
@@ -453,7 +491,12 @@ fn outcome(config: &Config, goes: &[Go]) -> Outcome {
     }
     // Never worse than standard: neither on swipes nor on the rest.
     let standard = score(config, &Fit::default(), goes);
-    if best.caught < standard.caught || best.fooled > standard.fooled { (fit, best) = (Fit::default(), standard) }
+    if best.caught < standard.caught || best.fooled > standard.fooled {
+        // That may be the swipes' doing, or the resting hand's.
+        fit = Fit { resting, ..Fit::default() };
+        best = score(config, &fit, goes);
+        if best.caught < standard.caught || best.fooled > standard.fooled { (fit, best) = (Fit::default(), standard) }
+    }
 
     // Held shapes, only where yours need more room than the standard limits give.
     let normal = Limits::default();
@@ -480,6 +523,7 @@ fn outcome(config: &Config, goes: &[Go]) -> Outcome {
     for (g, s) in &was.swipes { if !did(Ask::Swipe(*g)) { fit.swipes.insert(*g, *s); } }
     if !did(Ask::Swipe(Gesture::SwipeLeft)) && !did(Ask::Swipe(Gesture::SwipeRight)) { fit.in_front = was.in_front }
     if !did(Ask::Click) { fit.touch = was.touch }
+    if !did(REST) { fit.resting = was.resting }
     if let Some(old) = was.shapes {
         let mut l = fit.shapes.unwrap_or(normal);
         if !did(Ask::Pinch) { l.pinch = old.pinch }
@@ -495,6 +539,7 @@ fn outcome(config: &Config, goes: &[Go]) -> Outcome {
     for s in fit.swipes.values_mut() { round(&mut s.distance); round(&mut s.speed); round(&mut s.lean) }
     if let Some(v) = fit.in_front.as_mut() { round(v) }
     if let Some(v) = fit.touch.as_mut() { round(v) }
+    if let Some(v) = fit.resting.as_mut() { round(v) }
     if let Some(l) = fit.shapes.as_mut() { for v in [&mut l.pinch, &mut l.chin, &mut l.thumb_up, &mut l.thumb_down, &mut l.thumb_left] { round(v) } }
     let lines = describe(config, &fit);
     Outcome { fitted: best, standard, lines, fit }
@@ -512,6 +557,7 @@ pub fn describe(config: &Config, fit: &Fit) -> Vec<(String, String, String)> {
         if matches!(g, Gesture::SwipeLeft | Gesture::SwipeRight) { add(format!("{name}: how far it may lean"), m.swipe_lean, s.lean, 0, "\u{b0}") }
     }
     if let Some(x) = fit.in_front { add("Hand held out, compared with your face".into(), 100.0 * m.swipe_in_front, 100.0 * x, 0, "%") }
+    if let Some(x) = fit.resting { add("Hand resting on your face, at most this large beside it".into(), 100.0 * RESTING.0, 100.0 * x, 0, "%") }
     let (n, l) = (Limits::default(), fit.shapes.unwrap_or_default());
     add("Pinch: gap between fingertips".into(), n.pinch, l.pinch, 2, " hands");
     if let Some(t) = fit.touch { add("Click: gap to your little finger".into(), crate::recognizer::TOUCH, t, 2, " hands") }

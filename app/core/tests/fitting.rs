@@ -4,7 +4,7 @@ mod moves;
 use gesture_core::capture::Frame;
 use gesture_core::config::{Config, Gesture, Tweak};
 use gesture_core::controller::Controller;
-use gesture_core::fit::{Ask, Fit, Fitting, Outcome, SwipeFit, steps};
+use gesture_core::fit::{Ask, Fit, Fitting, Outcome, REST, SwipeFit, steps};
 use gesture_core::poses::{Limits, Scene};
 use gesture_core::recognizer::Event;
 
@@ -49,7 +49,7 @@ fn guided(p: moves::Person, seed: u64) -> (Fit, Vec<String>, Outcome) {
         let mut d = moves::Dice::new(seed + n as u64);
         match ask {
             Ask::Swipe(g) => moves::a_swipe(p, "", g, &mut d).frames,
-            Ask::Everyday(i) => moves::everyday(p, ["scratching the face", "brushing hair aside", "reaching for a mug", "talking with your hands"][i], &mut d).frames,
+            Ask::Everyday(i) => moves::everyday(p, ["scratching the face", "brushing hair aside", "reaching for a mug", "talking with your hands", "resting the chin"][i], &mut d).frames,
             _ => unreachable!(),
         }
     });
@@ -114,7 +114,7 @@ fn poor_goes_are_explained_and_done_again() {
             (Ask::Swipe(_), 0) => moves::a_swipe(p, "", Gesture::SwipeRight, &mut d).frames,
             (Ask::Swipe(_), 1) => vec![],
             (Ask::Swipe(g), _) => moves::a_swipe(p, "", g, &mut d).frames,
-            (Ask::Everyday(i), _) => moves::everyday(p, ["scratching the face", "brushing hair aside", "reaching for a mug", "talking with your hands"][i], &mut d).frames,
+            (Ask::Everyday(i), _) => moves::everyday(p, ["scratching the face", "brushing hair aside", "reaching for a mug", "talking with your hands", "resting the chin"][i], &mut d).frames,
             _ => unreachable!(),
         }
     });
@@ -197,7 +197,7 @@ fn doing_one_over_keeps_the_rest() {
     let (f, _) = record(&config, |ask, n| match ask {
         Ask::Swipe(g) if g != Gesture::SwipeUp => moves::a_swipe(p, "", g, &mut moves::Dice::new(40 + n as u64)).frames,
         Ask::Swipe(_) => unreachable!(),
-        Ask::Everyday(_) => moves::everyday(p, "scratching the face", &mut moves::Dice::new(n as u64)).frames,
+        Ask::Everyday(_) => moves::everyday(p, if ask == REST { "resting the chin" } else { "scratching the face" }, &mut moves::Dice::new(n as u64)).frames,
         _ => unreachable!(),
     });
     assert_eq!(f.outcome().fit.swipes[&Gesture::SwipeUp], kept);
@@ -212,11 +212,11 @@ fn an_easygoing_pinch_gets_more_room() {
     let mut config = Config::default();
     for g in [Gesture::SwipeLeft, Gesture::SwipeRight, Gesture::SwipeUp, Gesture::SwipeDown, Gesture::Chin, Gesture::ThumbsUp, Gesture::ThumbsDown, Gesture::ThumbLeft] { config.tweaks.insert(g, Tweak { off: true, ..Tweak::default() }); }
     config.click_finger = gesture_core::config::ClickFinger::Middle;
-    assert_eq!(steps(&config), [Ask::Pinch]);
+    assert_eq!(steps(&config), [REST, Ask::Pinch]);
     let mut widened = 0;
     for k in 0..12 {
         let spec = gap(0.2 + 0.02 * k as f32);
-        let (f, _) = record_or_give_up(&config, |_, n| moves::held(p, spec, false, 1.6, &mut moves::Dice::new(n as u64)));
+        let (f, _) = record_or_give_up(&config, |ask, n| if ask == REST { moves::everyday(p, "resting the chin", &mut moves::Dice::new(n as u64)).frames } else { moves::held(p, spec, false, 1.6, &mut moves::Dice::new(n as u64)) });
         let Some(f) = f else { continue };
         let Some(l) = f.outcome().fit.shapes else { continue };
         widened += 1;
@@ -234,9 +234,46 @@ fn it_moves_on_from_what_keeps_failing() {
     let (f, problems) = record(&swipes_only(), |ask, n| match ask {
         Ask::Swipe(Gesture::SwipeLeft) => vec![],
         Ask::Swipe(g) => moves::a_swipe(p, "", g, &mut moves::Dice::new(n as u64)).frames,
-        _ => moves::everyday(p, "scratching the face", &mut moves::Dice::new(n as u64)).frames,
+        _ => moves::everyday(p, if ask == REST { "resting the chin" } else { "scratching the face" }, &mut moves::Dice::new(n as u64)).frames,
     });
     assert_eq!(problems.len(), 3, "{problems:?}");
     let fit = f.outcome().fit;
     assert!(!fit.swipes.contains_key(&Gesture::SwipeLeft) && fit.swipes.contains_key(&Gesture::SwipeRight), "{fit:?}");
+}
+
+#[test]
+fn resting_your_chin_can_be_added_without_recording_the_rest_again() {
+    // Someone with a large hand: by the usual limit it isn't always clear that it rests on the face.
+    let p = moves::people(90_000, 60).into_iter().max_by(|a, b| a.palm.total_cmp(&b.palm)).unwrap();
+    let mut config = Config::default();
+    let kept = SwipeFit { distance: 0.9, speed: 6.5, lean: 28.0 };
+    config.fit.swipes.insert(Gesture::SwipeUp, kept);
+    (config.fit.in_front, config.fit.touch, config.fit.shapes) = (Some(0.58), Some(0.38), Some(Limits { pinch: 0.3, ..Limits::default() }));
+    let mut f = Fitting::just(&config, REST);
+    let (mut now, mut scene, mut goes) = (0.0, Scene::default(), 0);
+    while !f.done() {
+        now += 1.0 / 30.0;
+        f.update(&Scene::default(), now);
+        if !f.capturing() { continue }
+        assert_eq!(f.ask(), Some(REST));
+        goes += 1;
+        let frames = moves::resting(p, "finger up the cheek", 8.0, &mut moves::Dice::new(goes)).frames;
+        let began = now;
+        for x in frames.iter().filter(|x| x.t > 1.0) { scene = scene.next(&x.raw_hands(), x.face(), x.aspect); now = began + x.t; f.update(&scene, now); if !f.capturing() { break } }
+        assert!(goes < 6, "{:?}", f.problem());
+    }
+    let fit = f.outcome().fit;
+    assert_eq!((fit.swipes[&Gesture::SwipeUp], fit.in_front, fit.touch, fit.shapes), (kept, config.fit.in_front, config.fit.touch, config.fit.shapes));
+    assert!(fit.resting.is_some_and(|r| r > 0.55 && r <= 0.66), "{fit:?}");
+    // And it helps with that very thing.
+    let scrolled = |fit: &Fit| -> usize { (0..4).map(|k| {
+        let mut c = Controller::new(Config { fit: fit.clone(), ..Config::default() });
+        c.rec.awake = true;
+        let mut s = Scene::default();
+        moves::resting(p, "finger up the cheek", 30.0, &mut moves::Dice::new(900 + k)).frames.iter()
+            .map(|x| { s = s.next(&x.raw_hands(), x.face(), x.aspect); c.rec.update(&s, 100.0 + x.t).iter().filter(|e| matches!(e, Event::Scroll(_))).count() }).sum::<usize>()
+    }).sum() };
+    assert!(scrolled(&fit) * 4 < scrolled(&Fit::default()).max(4), "{} with, {} without", scrolled(&fit), scrolled(&Fit::default()));
+    // Files from before know nothing of it, and 0.6.0 doesn't mind it.
+    assert!(!toml::to_string(&Fit { in_front: Some(0.5), ..Fit::default() }).unwrap().contains("resting"));
 }

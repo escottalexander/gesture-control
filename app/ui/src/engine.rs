@@ -358,6 +358,11 @@ impl Engine {
         self.fitted = None;
         self.set_mode(Mode::Fit(Box::new(Fitting::new(&self.ctl.config))), cx);
     }
+    /// Records only this one, leaving everything recorded before as it is.
+    pub fn start_fitting_just(&mut self, ask: gesture_core::fit::Ask, cx: &mut Context<Self>) {
+        self.fitted = None;
+        self.set_mode(Mode::Fit(Box::new(Fitting::just(&self.ctl.config, ask))), cx);
+    }
     /// Skips a step, say.
     pub fn change_fitting(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Fitting)) {
         if let Mode::Fit(f) = &mut self.mode { change(f) }

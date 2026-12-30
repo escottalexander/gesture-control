@@ -41,7 +41,7 @@ choose an X11 (Xorg) session; on Windows, nothing needs allowing.
 **Tutorial** (under Setup) walks through each basic gesture: it shows how, then lets you try it on a practice screen that only your hands can move, and lets you change what each one does as you go.
 
 **Fit gestures to me** (under Tuning, and at the end of the tutorial) fits the limits to your hand, speed and style. You do each swipe three
-times and the other basic gestures twice, plus a few movements that shouldn't count, such as scratching your face. If one goes wrong it says why
+times and the other basic gestures twice, plus a few movements that shouldn't count, such as scratching your face or resting your chin on your hand. **Only rest your chin** adds just that one to what you recorded before. If one goes wrong it says why
 and asks again. You see what would change and can try it before keeping it; it's never kept if it does worse on your own recording than the
 standard limits. Only the resulting numbers are stored, in the app's settings on your computer: no pictures and no recorded movements. Reset puts
 the standard limits back.
@@ -99,7 +99,8 @@ With **Coach me** on (Settings), the panel says when a gesture nearly matched ("
 tracked points (never video) for a gesture that keeps getting missed.
 
 A swipe has to be quick, with the hand held the right way and out in front of you. Scratching your face, brushing your hair, adjusting your
-glasses or resting your chin on your hand are left alone. If you talk with your hands a lot, some of that can still pass for a swipe: try **Fit gestures to me**.
+glasses or resting your chin on your hand are left alone. A hand resting on your face or chin, whichever fingers
+are out, doesn't scroll, click or count either; only one finger right on your chin dictates. If you talk with your hands a lot, some of that can still pass for a swipe: try **Fit gestures to me**.
 
 ## Agents
 

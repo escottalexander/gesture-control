@@ -2,7 +2,7 @@
 use crate::config::{ClickFinger, Controls, Gesture, Modifier, Motion, ScrollWith, Timing, Tweak};
 use crate::custom::{Custom, Kind, Snap};
 use crate::fit::Fit;
-use crate::poses::{Face, Hand, Point, Pose, Scene, dist};
+use crate::poses::{Face, Hand, Head, Point, Pose, Scene, dist};
 use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -126,7 +126,7 @@ const SETS_OFF: f32 = 1.0;
 
 /// A finger pointing at the screen: since when, when it last looked like one, and its lean, smoothed.
 #[derive(Clone, Copy)]
-struct Pointing { since: f64, seen: f64, lean: f32 }
+struct Pointing { since: f64, seen: f64, lean: f32, /** Where it began. */ at: Point }
 /// Leaning less than this either way, in palm lengths, is pointing straight at the screen: no
 /// scrolling. Recordings: straight at it is about 0, fully up about -0.8, fully down about +1.2.
 const POINT_UP: f32 = -0.3;
@@ -330,6 +330,46 @@ const MODIFIER_CHANGED: f64 = 0.25;
 /// Two hands share the picture, so there is less room to sweep.
 const MODIFIED_SWIPE: f32 = 0.8;
 
+/// A hand in view, and whether it rests on the face: chin on a fist, finger up the cheek, lips between the fingers.
+/// Such a hand looks like pointing, pinching or a count for as long as you sit there, so it does nothing.
+#[derive(Clone, Debug)]
+struct Seen { /** The last seconds over the face: when, where the hand was, and the head. */ path: VecDeque<(f64, Point, Point)>, at: Point, t: f64, /** How large it looks beside the face, steadied, and over how many frames. */ size: f32, frames: u16, /** Since when it has touched the face, and when it last did. */ on: Option<(f64, f64)>, /** Where it was then. */ spot: Point, /** Since when it has been held out in front of the face. */ out: Option<f64> }
+/// A hand touching the face is as far away as the face is, and looks about this large beside it, at most.
+pub const ON_FACE: f32 = 0.55;
+/// The same, as a share of how large yours looks out in the air, once you've used it there.
+const ON_FACE_OF_AIR: f32 = 0.9;
+/// Larger than this, it's nearer the camera than your face, however it moves.
+const ON_FACE_MOST: f32 = 0.62;
+/// Fingers this near the edge of the head, in face heights, touch it.
+pub const ROOM: f32 = 0.08;
+/// For how long to compare where the hand and the head went.
+const ALONG: f64 = 2.0;
+/// Staying put on the face this long is resting.
+const STAYS: f64 = 3.0;
+/// How far the head moved, and how far the hand moved against it, in face heights. `None` if it's too soon to tell.
+fn moved_apart(path: &VecDeque<(f64, Point, Point)>, height: f32) -> Option<(f32, f32)> {
+    if path.back().zip(path.front()).is_none_or(|(b, a)| b.0 - a.0 < 1.2) { return None }
+    // In fifths of a second, so jitter evens out.
+    let mut parts: Vec<(Point, Point)> = vec![];
+    let (mut n, mut sum, mut until) = (0.0, ((0.0, 0.0), (0.0, 0.0)), path[0].0 + 0.2);
+    for (t, a, b) in path {
+        n += 1.0;
+        sum = ((sum.0.0 + a.0, sum.0.1 + a.1), (sum.1.0 + b.0, sum.1.1 + b.1));
+        if *t >= until { parts.push(((sum.0.0 / n, sum.0.1 / n), (sum.1.0 / n, sum.1.1 / n))); (n, sum, until) = (0.0, ((0.0, 0.0), (0.0, 0.0)), t + 0.2) }
+    }
+    let spread = |f: &dyn Fn(&(Point, Point)) -> Point| {
+        let r = |v: &mut dyn Iterator<Item = f32>| { let (a, b) = v.fold((f32::MAX, f32::MIN), |(a, b), x| (a.min(x), b.max(x))); b - a };
+        r(&mut parts.iter().map(|p| f(p).0)).hypot(r(&mut parts.iter().map(|p| f(p).1))) / height
+    };
+    Some((spread(&|p| p.1), spread(&|p| (p.0.0 - p.1.0, p.0.1 - p.1.1))))
+}
+/// The face is often hidden by the hand on it, so where it was counts for this long.
+const HEAD_KEPT: f64 = 5.0;
+/// A hand that rested may drift off the face for this long and still be resting, or on its way down.
+const REST_GONE: f64 = 0.4;
+/// Having rested a while, a hand may look this much larger before it's taken for held out in front.
+const REST_SLACK: f32 = 0.15;
+
 #[derive(Default)]
 struct Held { gesture: Option<Gesture>, since: f64, seen: f64, fired: bool }
 
@@ -378,6 +418,20 @@ pub struct Recognizer {
     now: f64,
     /// The middle of your face and its height, if it's in view.
     face: Option<(Point, f32)>,
+    /// Where the head was last seen, and when.
+    head: Option<(Head, f64)>,
+    /// The hands in view, for telling which of them rest on the face.
+    seen: Vec<Seen>,
+    /// How large your hand looked beside your face while it certainly rested there.
+    rest_size: Option<f32>,
+    /// And how large it usually looks out in the air, scrolling or moving the cursor, with how many frames say so.
+    air_size: Option<(f32, u32)>,
+    /// When a hand last rested on the face.
+    last_rest: f64,
+    /// The hand followed is resting on the face.
+    resting: bool,
+    /// The hand first in view is resting, so the other one is followed instead: when that was last seen.
+    passed_over: Option<f64>,
     /// The latest movement that went as far as a swipe, and why it wasn't one if it wasn't.
     pub stroke: Option<(Gesture, Stroke, Option<Everyday>)>,
 }
@@ -441,7 +495,7 @@ impl Recognizer {
                      pause_when_away: true, click_finger: ClickFinger::Ring, controls: Controls::default(), tweaks: BTreeMap::new(), fit: Fit::default(), modified: false,
                      modifier_hand: None, wake: Held::default(), paused: false, recording: false, can_discard: false, t: Track::default(),
                      palm_ready: None, pinch: None, last_click: None, own: Held::default(), both: Held::default(),
-                     recent: VecDeque::new(), last_turn: 0.0, away_since: None, blocked: BTreeMap::new(), gait: Gait::new(), near: None, near_hinted: false, last_own: f64::MIN, now: 0.0, face: None, stroke: None }
+                     recent: VecDeque::new(), last_turn: 0.0, away_since: None, blocked: BTreeMap::new(), gait: Gait::new(), near: None, near_hinted: false, last_own: f64::MIN, now: 0.0, face: None, head: None, seen: vec![], rest_size: None, air_size: None, last_rest: f64::MIN, resting: false, passed_over: None, stroke: None }
     }
 
     /// While dictating, only the end of the gesture, a fist, and start/finish gestures count.
@@ -451,6 +505,7 @@ impl Recognizer {
     pub fn reset(&mut self) {
         (self.t, self.pinch, self.palm_ready, self.paused, self.away_since) = (Track::default(), None, None, false, None);
         (self.own, self.both, self.wake, self.modifier_hand, self.modified) = (Held::default(), Held::default(), Held::default(), None, false);
+        (self.passed_over, self.resting) = (None, false);
         self.recent.clear();
     }
 
@@ -467,6 +522,7 @@ impl Recognizer {
         self.notice_away(scene, now);
         let empty = Scene::default();
         let scene = if self.paused { &empty } else { scene };
+        self.notice_rest(scene, now);
         let split = self.split_modifier(scene, now);
         let scene = &split;
         self.gait.update(scene, now);
@@ -488,9 +544,12 @@ impl Recognizer {
         if mine.iter().any(|e| matches!(e, Event::Do(_))) { self.last_own = now }
         // Turning on and the cursor do nothing else.
         events.extend(mine.into_iter().filter(|e| !matches!(e, Event::Do(g) | Event::End(g) if self.is_control(*g))));
+        // The built-in ones leave a hand on your face alone. Yours may well cross it, so they see everything.
+        let left = self.without_resting(scene, &mut events);
+        let scene = left.as_ref().unwrap_or(scene);
         let open = |h: &Option<Hand>| h.as_ref().is_some_and(|h| h.pose.is_open());
         let both_open = open(&scene.hand) && open(&scene.other);
-        let both = (!busy && !self.recording && own.is_none() && both_open && !self.standard_off(Gesture::BothPalms)).then_some(Gesture::BothPalms);
+        let both = (!busy && !self.recording && own.is_none() && both_open && !self.resting && !self.standard_off(Gesture::BothPalms)).then_some(Gesture::BothPalms);
         let hold = self.hold_of(Gesture::BothPalms);
         self.both.update(both, hold, 0.25, now, &mut events);
         let quiet = own.is_some() || (both_open && self.awake);
@@ -615,6 +674,88 @@ impl Recognizer {
         }
     }
 
+    // ---- resting on your face ----
+    /// Keeps track of which hands rest on the face. Over it isn't enough: a hand held out in front looks larger.
+    fn notice_rest(&mut self, scene: &Scene, now: f64) {
+        if self.fit.resting == Some(0.0) { self.seen.clear(); return }
+        if let Some(f) = &scene.face { self.head = Some((f.head(), now)) }
+        let head = self.head.filter(|(_, t)| now - t < HEAD_KEPT).map(|h| h.0);
+        let usual = self.air_size.filter(|a| a.1 >= 15).map_or(ON_FACE, |a| (ON_FACE_OF_AIR * a.0).clamp(0.5, 0.6));
+        let limit = self.fit.resting.unwrap_or(usual).max(self.rest_size.map_or(0.0, |s| 1.08 * s));
+        let (mut rest_size, mut air_size) = (self.rest_size, self.air_size);
+        let mut seen = vec![];
+        for (k, h) in [&scene.hand, &scene.other].into_iter().enumerate().filter_map(|(k, h)| Some((k, h.as_ref()?))) {
+            let c = h.center();
+            // The other hand, coming up beside it, isn't the one that was there.
+            let mine = |s: &&Seen| [&scene.hand, &scene.other].into_iter().flatten().all(|o| dist(s.at, o.center()) >= dist(s.at, c));
+            let was = self.seen.iter().filter(|s| dist(s.at, c) < 1.2 * h.scale).filter(mine).min_by(|a, b| dist(a.at, c).total_cmp(&dist(b.at, c)));
+            let looks = head.map_or(1.0, |x| h.scale / x.height);
+            let on = was.and_then(|s| s.on);
+            // Quick to settle at first, steady after.
+            let frames = was.map_or(1, |s| s.frames.saturating_add(1));
+            let size = was.map_or(looks, |s| s.size + (1.0 / frames as f32).max(0.15) * (looks - s.size));
+            // The longer it has rested, the more it takes to be anything else.
+            let slack = 1.0 + REST_SLACK * on.map_or(0.0, |(since, last)| ((last - since) / 2.0).min(1.0) as f32);
+            // What began out in the air goes on, even across your face.
+            let in_use = k == 0 && on.is_none() && (self.pinch.is_some()
+                || self.t.point.is_some_and(|p| now - p.since > self.timing.scroll_hold && (dist(p.at, c) < 0.5 * h.scale || was.and_then(|s| s.out).is_some_and(|t| now - t > 0.6))));
+            let over = head.is_some_and(|x| x.meets(h, if on.is_some() { 2.0 * ROOM } else { ROOM }));
+            // Whatever its size, a hand that goes where the head goes is on it. That tells how large yours looks there.
+            let mut path = was.map(|s| s.path.clone()).filter(|_| over && scene.face.is_some()).unwrap_or_default();
+            if let Some(x) = head.filter(|_| over && scene.face.is_some()) { path.push_back((now, c, x.middle)) }
+            while path.front().is_some_and(|s| now - s.0 > ALONG) { path.pop_front(); }
+            let working = k == 0 && (self.pinch.as_ref().is_some_and(|p| p.moved) || self.t.point.is_some_and(|p| now - p.since > 0.5));
+            // Out in the air it shows how large it looks there: on the face is smaller.
+            if working && !over && now - self.last_rest > 5.0 {
+                let (a, n) = air_size.unwrap_or((size, 0));
+                air_size = Some((a + (1.0 / (n + 1) as f32).max(0.02) * (size - a), (n + 1).min(1000)));
+                if let Some(s) = rest_size.as_mut() { *s = s.min(0.92 * size) }
+            }
+            let could = size < ON_FACE_MOST && !(k == 0 && (self.pinch.as_ref().is_some_and(|p| p.moved) || h.pointing().is_some_and(|l| l > POINT_DOWN)));
+            // Or one that stays put on it for a good while, unless yours is known to look like that out in the air.
+            let long = was.and_then(|s| s.out).is_some_and(|t| now - t > STAYS) && air_size.is_none_or(|a| a.1 < 15 || size < 0.92 * a.0);
+            let along = could && head.and_then(|x| moved_apart(&path, x.height)).is_some_and(|(head, apart)| head > 0.04 && apart < 0.35 * head || long && apart < 0.08);
+            if along { rest_size = Some(rest_size.map_or(size, |s: f32| s.max(size))) }
+            // Leaning on it, a finger points up or across, hardly ever down. Tipped down in the first moments, it's scrolling.
+            let lean = h.pointing().filter(|_| k == 0 && h.pose != Pose::Chin);
+            let down = lean.is_some_and(|l| l > 0.35) && on.is_none_or(|(since, _)| now - since < 1.5) && size > 0.5;
+            let touches = !down && (!in_use || along) && size < limit * slack && over
+                // Hidden face: it's still there as long as the hand hasn't moved off.
+                || scene.face.is_none() && on.is_some() && was.is_some_and(|s| dist(s.spot, c) < 0.6 * h.scale);
+            if touches { self.last_rest = now }
+            let on = if touches { Some((on.map_or(now, |o| o.0), now)) } else { on.filter(|_| !down).filter(|(since, last)| now - last < (last - since).clamp(0.07, REST_GONE)) };
+            seen.push(Seen { path, at: c, t: now, size, frames, on, spot: if touches { c } else { was.map_or(c, |s| s.spot) }, out: (over && on.is_none()).then(|| was.and_then(|s| s.out).unwrap_or(now)) });
+        }
+        // Lost for a moment, as hands on faces often are.
+        seen.extend(self.seen.iter().filter(|s| now - s.t < 1.0 && seen.iter().all(|n| dist(n.at, s.at) > 0.05)).cloned().collect::<Vec<_>>());
+        (self.seen, self.rest_size, self.air_size) = (seen, rest_size, air_size);
+    }
+    fn rests(&self, h: &Hand) -> bool { let c = h.center(); self.seen.iter().any(|s| s.t >= self.now && s.at == c && s.on.is_some()) }
+
+    /// The picture without a resting hand, if there's another one to follow; a finger on the chin is a gesture, though.
+    fn without_resting(&mut self, scene: &Scene, events: &mut Vec<Event>) -> Option<Scene> {
+        let idle = |h: &Option<Hand>| h.as_ref().is_some_and(|h| self.rests(h));
+        let (first, second) = (idle(&scene.hand), idle(&scene.other));
+        let chin = self.t.pose == Some(Pose::Chin) || scene.hand.as_ref().is_some_and(|h| h.pose == Pose::Chin);
+        let pass = if self.passed_over.is_some() {
+            // What the other hand is doing goes on when this one leaves the face, or that one blurs for a moment.
+            if scene.other.is_some() { self.passed_over = Some(self.now) }
+            let doing = self.recording || self.pinch.is_some() || self.t.fired;
+            self.passed_over.is_some_and(|t| self.now - t < 0.25) && (first || doing) && (!second || doing)
+        } else { first && !second && scene.other.is_some() && !chin && !self.recording };
+        if pass != self.passed_over.is_some() {
+            // Another hand from here on.
+            self.end_pose(events);
+            self.let_go(events);
+            (self.t, self.passed_over) = (Track::default(), pass.then_some(self.now));
+        }
+        self.resting = first && !pass;
+        if !pass && !(second && !self.recording) { return None }
+        let mut rest = scene.clone();
+        if pass { rest.hand = rest.other.take() } else { rest.other = None }
+        Some(rest)
+    }
+
     // ---- the modifier hand ----
     /// Takes the hand holding the modifier pose out of the picture, and notes whether it is there.
     /// Once it counts, that hand is followed by where it is rather than by its shape, since a fist is
@@ -627,7 +768,9 @@ impl Recognizer {
             (self.modifier_hand, self.modified) = (None, false);
             return scene.clone();
         };
-        let is = |h: &Hand| h.pose == want || want == Pose::Fist && h.pose == Pose::None && h.nearly_fist();
+        // Your chin on your fist changes nothing about what the other hand does.
+        let idle: Vec<Point> = [&scene.hand, &scene.other].into_iter().flatten().filter(|h| self.rests(h)).map(Hand::center).collect();
+        let is = |h: &Hand| !idle.contains(&h.center()) && (h.pose == want || want == Pose::Fist && h.pose == Pose::None && h.nearly_fist());
         let away = |h: &Hand, at: Point| dist(h.center(), at) / h.scale;
         let hands: Vec<&Hand> = [&scene.hand, &scene.other].into_iter().flatten().collect();
 
@@ -728,8 +871,11 @@ impl Recognizer {
         let held = now - self.t.since;
         let watched = self.t.trail.front().map_or(0.0, |s| now - s.t);
         // A raised hand counts, thumb out or alongside: four fingers up is what matters.
-        if hand.pose.is_open() && self.is_still(hand) && held >= 0.3 && watched >= 0.25 { self.palm_ready = Some((now, hand.center())) }
+        if self.resting { self.palm_ready = None }
+        else if hand.pose.is_open() && self.is_still(hand) && held >= 0.3 && watched >= 0.25 { self.palm_ready = Some((now, hand.center())) }
         if self.t.fired { return None }
+        // Nothing shown while leaning on it counts, nor does the time it was. A finger on the chin does.
+        if self.resting && !self.recording && hand.pose != Pose::Chin { (self.t.still_at, self.t.since) = (None, now); return None }
         let tm = &self.timing;
         let event = if self.recording {
             let toggle = pose_gesture(hand.pose).filter(|g| self.toggles.contains(g) && !self.standard_off(*g));
@@ -925,7 +1071,7 @@ impl Recognizer {
         if !now_showing { return } // opening up: hold still until we're sure
         let at = hand.center();
         if self.pinch.is_none() {
-            if now - since < self.timing.pinch_hold { return }
+            if self.resting && shape.is_ok() || now - since < self.timing.pinch_hold { return }
             // A hand curled on its way back from a swipe looks like a pinch, but it's moving fast.
             if self.speed(hand, now) > PINCH_STILL { return }
             let c = &self.controls;
@@ -1187,10 +1333,11 @@ impl Recognizer {
     /// Point at the screen to hold still; lean the finger up or down to scroll that way, faster the
     /// farther it leans. Nothing is a movement: where the finger points sets the speed.
     fn point_scroll(&mut self, hand: &Hand, now: f64) -> Option<Event> {
+        if self.resting { self.t.point = None; return None }
         let lean = hand.pointing().filter(|_| hand.pose != Pose::Chin);
         match (lean, self.t.point.as_mut()) {
             (Some(l), Some(p)) => { p.seen = now; p.lean += 0.35 * (l - p.lean) }
-            (Some(l), None) => self.t.point = Some(Pointing { since: now, seen: now, lean: l }),
+            (Some(l), None) => self.t.point = Some(Pointing { since: now, seen: now, lean: l, at: hand.center() }),
             (None, Some(p)) if now - p.seen > POINT_GONE => self.t.point = None,
             _ => {}
         }

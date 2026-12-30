@@ -73,6 +73,9 @@ fn face_with(turn: f32, expressions: Vec<f32>) -> Face {
     (p[234], p[454]) = ((0.62, 0.4), (0.38, 0.4));
     (p[33], p[263]) = ((0.56, 0.35), (0.44, 0.35));
     p[1] = (0.5 - 0.12 * turn, 0.42);
+    // Drawn hands are held out in front, so they look over 0.6 of the face's height, as recorded at a desk.
+    // At half of it, a hand by the face would be resting on it.
+    for q in &mut p { *q = (0.5 + 0.8 * (q.0 - 0.5), 0.6 + 0.8 * (q.1 - 0.6)) }
     Face::new(&p, expressions, ASPECT).unwrap()
 }
 fn face(turn: f32) -> Face { face_with(turn, vec![0.0; 52]) }
@@ -81,8 +84,8 @@ fn face(turn: f32) -> Face { face_with(turn, vec![0.0; 52]) }
 fn face_behind(bob: f32) -> Face {
     let mut f = face(0.0);
     let c = (0.5 * ASPECT, 0.35);
-    for p in &mut f.pts { *p = (c.0 + 0.7 * (p.0 - 0.5 * ASPECT), c.1 + 0.7 * (p.1 - 0.4) + bob) }
-    f.height *= 0.7;
+    for p in &mut f.pts { *p = (c.0 + 0.875 * (p.0 - 0.5 * ASPECT), c.1 + 0.875 * (p.1 - 0.44) + bob) }
+    f.height *= 0.875;
     f
 }
 
