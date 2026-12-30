@@ -334,8 +334,9 @@ const MODIFIED_SWIPE: f32 = 0.8;
 /// Such a hand looks like pointing, pinching or a count for as long as you sit there, so it does nothing.
 #[derive(Clone, Debug)]
 struct Seen { /** The last seconds over the face: when, where the hand was, and the head. */ path: VecDeque<(f64, Point, Point)>, at: Point, t: f64, /** How large it looks beside the face, steadied, and over how many frames. */ size: f32, frames: u16, /** Since when it has touched the face, and when it last did. */ on: Option<(f64, f64)>, /** Where it was then. */ spot: Point, /** Since when it has been held out in front of the face. */ out: Option<f64> }
-/// A hand touching the face is as far away as the face is, and looks about this large beside it, at most.
-pub const ON_FACE: f32 = 0.55;
+/// A hand touching the face is as far away as the face is, and looks about this large beside it.
+/// Some look larger there, but so do some held out in front: until yours has been seen, the real gestures come first.
+pub const ON_FACE: f32 = 0.51;
 /// The same, as a share of how large yours looks out in the air, once you've used it there.
 const ON_FACE_OF_AIR: f32 = 0.9;
 /// Larger than this, it's nearer the camera than your face, however it moves.

@@ -514,6 +514,15 @@ pub fn real(p: Person, kind: &'static str, place: Place, d: &mut Dice) -> Trial 
             s.hold(d.between(2.0, 5.0));
             s.resting = false;
         }
+        // To turn it on, or to change what the other hand does: held up to the camera.
+        "an open palm" | "a fist" => {
+            let shape = if kind == "a fist" { s.thumb = h3::THUMB_ACROSS; [CURLED; 4] } else { FLAT };
+            let turn = [d.between(-5.0, 12.0), -d.between(0.0, 18.0), d.between(-15.0, 15.0)];
+            s.start_below(below, shape, [0.0, -30.0, 0.0]);
+            s.key(d.between(0.4, 0.7), at, size, shape, turn);
+            onset = s.t;
+            s.hold(d.between(1.5, 2.5));
+        }
         _ => {
             s.thumb = h3::Thumb::On(2, 2, [-0.04, 0.02, 0.09]);
             let turn = [d.between(-5.0, 12.0), -d.between(0.0, 18.0), d.between(-15.0, 15.0)];
