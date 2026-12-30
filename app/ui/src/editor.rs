@@ -128,8 +128,8 @@ const TUNERS: [Change; 11] = [
     ("Cursor speed", "", "", 100.0, 1200.0, 20.0, |c| c.motion.cursor_speed, |c, v| c.motion.cursor_speed = v),
     ("Cursor steadiness", "Higher is steadier but a little slower to follow.", "", 0.0, 1.0, 0.05,
      |c| c.controls.steadiness, |c, v| c.controls.steadiness = v),
-    ("Head turn distance", "How far the cursor goes when you look well to one side, with \"Follow my head\" on under Controls.", " pt", 300.0, 5000.0, 100.0,
-     |c| c.motion.head_speed, |c, v| c.motion.head_speed = v),
+    ("Tilting speed", "How fast the cursor goes with your hand tilted all the way while pinching.", " pt/s", 400.0, 5000.0, 100.0,
+     |c| c.motion.turn_speed, |c, v| c.motion.turn_speed = v),
     ("Hold fingers", "How long to hold up fingers, both palms or one of your own gestures.", "s", 0.15, 1.5, 0.05,
      |c| c.timing.count_hold as f32, |c, v| c.timing.count_hold = v as f64),
     ("Hold thumbs up", "This sends things, so keep it fairly long.", "s", 0.3, 2.0, 0.05,
@@ -789,6 +789,7 @@ impl Editor {
                 if c.curl_off { shows.push(demo::Basic::TurnOff) }
                 if c.cursor.is_none() {
                     shows.push(demo::Basic::Cursor);
+                    if c.turn_cursor { shows.push(demo::Basic::Tilt) }
                     if config.click_finger != ClickFinger::Off { shows.push(demo::Basic::Click(config.click_finger)) }
                     if c.right_click { shows.push(demo::Basic::RightClick) }
                     if c.two_hands { shows.push(demo::Basic::TwoHands) }
@@ -813,8 +814,8 @@ impl Editor {
                     .child(div().flex().flex_wrap().gap_1().children(ScrollWith::ALL.into_iter().enumerate().map(|(i, s)| Button::new(("scroll", i)).small().label(s.name())
                         .map(|b| if s == c.scroll_with { b.primary() } else { b.outline() }).disabled(locked)
                         .on_click(cx.listener(move |me, _, _, cx| me.change_controls(cx, |c| c.scroll_with = s)))))).into_any_element(),
-                row("Follow my head", "While holding the cursor, turn your head left or right and the cursor follows, to reach another screen without your hand leaving the camera's view. How far is under Tuning.")
-                    .child(toggle("head", c.head_cursor, |c, on| c.head_cursor = on, cx)).into_any_element(),
+                row("Tilt to go further", "While holding the cursor, tilt your hand left or right like a dial and the cursor keeps going that way, to reach another screen without moving your arm. How fast is under Tuning.")
+                    .child(toggle("tilt", c.turn_cursor, |c, on| c.turn_cursor = on, cx)).into_any_element(),
                 row("Steady while walking", "Senses the rhythm of your steps and moves the cursor with your hand relative to your head. Standing still, moving your head moves nothing. Steadiness itself is under Tuning.")
                     .child(toggle("steady", c.steady_walk, |c, on| c.steady_walk = on, cx)).into_any_element(),
             ], border, muted))
@@ -1177,14 +1178,17 @@ impl Render for Editor {
         let body = if self.engine.read(cx).welcome { self.welcome(cx) } else { match self.tab { Tab::Gestures => self.gesture_list(cx), Tab::Create => self.create(cx), Tab::Controls => self.controls(cx), Tab::Tuning => self.tuning(cx), Tab::Tutorial => self.tutorial(room, cx), Tab::Settings => self.settings(cx) } };
         let widest = if self.tab == Tab::Tutorial { 1600.0 } else { 820.0 };
         let engine = self.engine.read(cx);
-        let (bad, unsaved) = (engine.config_error.clone(), engine.save_error.clone());
+        let (bad, unsaved, headless) = (engine.config_error.clone(), engine.save_error.clone(), engine.ctl.config.head_cursor_gone);
         let t = cx.theme();
-        let (bg, fg, danger) = (t.background, t.foreground, t.danger);
+        let (bg, fg, danger, primary) = (t.background, t.foreground, t.danger, t.primary);
         div().size_full().flex().flex_col().bg(bg).text_color(fg)
             .children(bad.map(|e| div().flex().items_center().gap_3().px_4().py_2().bg(danger.opacity(0.15))
                 .child(div().flex_1().text_sm().child(format!("The settings file has a mistake, so the defaults are in use and changes are off. {}", e.lines().next().unwrap_or("")))
                     .children(e.lines().last().filter(|_| e.lines().count() > 1).map(|l| div().child(l.to_string()))))
                 .child(Button::new("retry").small().outline().label("Try again").on_click(cx.listener(|me, _, _, cx| me.engine.update(cx, |e, cx| e.reload(cx)))))))
+            .when(headless, |d| d.child(div().flex().items_center().gap_3().px_4().py_2().bg(primary.opacity(0.12))
+                .child(div().flex_1().min_w_0().text_sm().child("The cursor no longer follows your head. Instead, tilt your hand to one side like a dial while you pinch: the cursor keeps going that way until your hand is level again."))
+                .child(Button::new("head-gone").small().outline().label("Got it").on_click(cx.listener(|me, _, _, cx| me.engine.update(cx, |e, cx| e.edit(cx, |c| c.head_cursor_gone = false)))))))
             .children(unsaved.map(|e| div().px_4().py_2().text_sm().bg(danger.opacity(0.15)).child(e)))
             .child(div().flex().flex_1().min_h_0()
                 .child(self.sidebar(cx))
@@ -1208,7 +1212,7 @@ impl Render for Live {
             Event::Do(g) | Event::End(g) => capital(&e.ctl.config.gesture_name(g)),
             Event::Wake => "On".into(), Event::Sleep => "Off".into(), Event::Fist => "Fist".into(), Event::Scroll(_) => "Scrolling".into(),
             Event::Click(1) => "Click".into(), Event::Click(_) => "Double click".into(), Event::RightClick => "Right click".into(),
-            Event::Grab | Event::Move(..) | Event::Look(_) | Event::Release => "Cursor".into(),
+            Event::Grab | Event::Move(..) | Event::Turn(_) | Event::Release => "Cursor".into(),
             Event::DragStart | Event::DragEnd => "Drag".into(), Event::Zoom(_) => "Zoom".into(),
             Event::NearMiss(g, _) => format!("Almost {}", e.ctl.config.gesture_name(g)),
         });

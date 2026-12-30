@@ -2,7 +2,7 @@
 use crate::config::{ClickFinger, Controls, Gesture, Modifier, Motion, ScrollWith, Timing, Tweak};
 use crate::custom::{Custom, Kind, Snap};
 use crate::fit::Fit;
-use crate::poses::{Face, Hand, Head, Point, Pose, Scene, dist};
+use crate::poses::{Hand, Head, Point, Pose, Scene, dist};
 use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -20,9 +20,8 @@ pub enum Event {
     /// A pinch took hold of the cursor, moved it (in palm lengths), and let go.
     Grab,
     Move(f32, f32),
-    /// The head turned while holding the cursor: how far, as a share of looking well to the side.
-    /// Positive is to your right.
-    Look(f32),
+    /// The hand is tilted to one side while holding the cursor: for how many seconds at full speed, right positive.
+    Turn(f32),
     Release,
     /// A quick pinch. 2 is a double click.
     Click(u8),
@@ -199,14 +198,142 @@ const RESTING: f32 = 1.6;
 /// A finger flicked while pinching: bent and straightened, or the other way round.
 struct Flick { usual: f32, since: Option<f64>, most: f32, frames: u8 }
 
-struct Pinching { flick: Option<Flick>, /** Little and middle fingers. */ touch: [Toucher; 2], /** Since when the cursor has waited for a finger to touch. */ near: Option<f64>, seen: f64, /** Where it began, steadied. */ start: Point, steady: Steadier, moved: bool, used: bool, two: Option<Two>, two_seen: f64, look: Option<Look> }
-/// Following the head's turn while holding the cursor: smoothed, and where it last moved the cursor from.
-#[derive(Clone, Copy)]
-struct Look { turn: f32, from: f32, seen: f64 }
-/// Head turn, as `Face::turn` measures it, for looking well to one side (about 40 degrees).
-const LOOK_FULL: f32 = 0.6;
-/// Turns smaller than this back and forth are jitter or the sway of walking, and move nothing.
-const LOOK_SLACK: f32 = 0.04;
+struct Pinching { flick: Option<Flick>, /** Little and middle fingers. */ touch: [Toucher; 2], /** Since when the cursor has waited for a finger to touch. */ near: Option<f64>, seen: f64, /** Where it began, steadied. */ start: Point, steady: Steadier, moved: bool, used: bool, two: Option<Two>, two_seen: f64, dial: Option<Dial> }
+/// Tilting the hand to one side while it holds the cursor, like turning a dial: past a few degrees the cursor
+/// goes that way, faster the further. The angle is how far the palm has turned in the picture since the pinch
+/// began, from all of its points at once. That is what a camera sees best of a hand: it follows to about a degree.
+struct Dial { palm: [Point; 5], size: f32, /** Which way the little finger is: 1 right, -1 left. */ little: f32, since: f64, t: f64, angle: f32,
+              /** Level: the angle the hand last settled at, and where the wrist was then, across. */ rest: f32, wrist: f32,
+              /** Angles that were level not long ago, where the wrist was, and until when they still count. */ were: Vec<(f32, f32, f64)>,
+              /** Lately: when, the angle, and the wrist. */ recent: VecDeque<(f64, f32, f32)>,
+              /** Turned back: where, until it's level again or turns out further. */ back: Option<f32>, /** Past the dead zone, and not back in it yet. */ out: bool }
+const PALM: [usize; 5] = [0, 5, 9, 13, 17];
+/// From the elbow to the wrist, in palm lengths, on the short side. An arm swinging sideways from the elbow tilts the hand along.
+const FOREARM: f32 = 2.4;
+/// It takes this long to see how the hand rests.
+const SETTLE: f64 = 0.25;
+/// Level follows a sagging wrist slowly, in seconds.
+const SAG_EASE: f32 = 1.5;
+/// Settled: turning no more than this, in degrees, and the wrist going no further than this, in palm lengths, over `TURNED_WITHIN`.
+const SETTLED: (f32, f32) = (2.0, 0.08);
+/// Settled away from level by more than this, in degrees, the new angle is level. The old one still is for a while, in seconds:
+/// if that was half a tilt, going back from it isn't one the other way.
+const RESETTLED: f32 = 3.0;
+const WAS_LEVEL: f64 = 3.0;
+/// Turned back this far this quickly, the cursor stops, in degrees and seconds.
+const TURNED_BACK: f32 = 4.0;
+const TURNED_WITHIN: f64 = 0.2;
+/// How much of the arm's sideways movement comes from swinging at the elbow, 0 to 1. That is a habit, so it's learned
+/// while you point: each time the hand settles somewhere else, from how much it turned on the way.
+#[derive(Clone, Debug, Default)]
+struct Arm { seen: VecDeque<f32> }
+/// Swings smaller than this, in degrees, are too small to learn from.
+const SWUNG: f32 = 7.0;
+impl Arm {
+    fn learn(&mut self, turned: f32, swing: f32) {
+        if swing.abs() < SWUNG { return }
+        self.seen.push_back((turned / swing).clamp(-0.5, 1.5));
+        if self.seen.len() > 15 { self.seen.pop_front(); }
+    }
+    /// The least and the most it's likely to be, and the likeliest. Until it's known, only that it's somewhere in between.
+    fn share(&self) -> (f32, f32, f32) {
+        if self.seen.len() < 3 { return (0.0, 1.0, 0.0) }
+        let mut v: Vec<f32> = self.seen.iter().copied().collect();
+        v.sort_by(f32::total_cmp);
+        let (middle, n) = (v[v.len() / 2], v.len() as f32);
+        // How far the middle half is spread, and more room while little has been seen.
+        let spread = (v[v.len() * 3 / 4] - v[v.len() / 4]) / 2.0;
+        let room = 1.5 * spread + 0.15 + 0.5 / n;
+        ((middle - room).clamp(0.0, 1.0), (middle + room).clamp(0.0, 1.0), middle.clamp(0.0, 1.0))
+    }
+}
+impl Dial {
+    fn new(h: &Hand, now: f64) -> Dial {
+        let (up, across) = ((h.pts[9].0 - h.pts[0].0, h.pts[9].1 - h.pts[0].1), (h.pts[17].0 - h.pts[5].0, h.pts[17].1 - h.pts[5].1));
+        Dial { palm: PALM.map(|i| h.pts[i]), wrist: h.pts[0].0, size: h.scale, little: if across.0 * -up.1 + across.1 * up.0 < 0.0 { -1.0 } else { 1.0 },
+               since: now, t: now, angle: 0.0, rest: 0.0, were: vec![], recent: VecDeque::new(), back: None, out: false }
+    }
+    /// How far the palm has turned since the start, clockwise as you see yourself, in degrees.
+    fn turned(&self, h: &Hand) -> f32 {
+        let now = PALM.map(|i| h.pts[i]);
+        let mid = |v: &[Point; 5]| v.iter().fold((0.0, 0.0), |s, p| (s.0 + p.0 / 5.0, s.1 + p.1 / 5.0));
+        let (a, b) = (mid(&self.palm), mid(&now));
+        let (mut along, mut across) = (0.0, 0.0);
+        for (p, q) in self.palm.iter().zip(&now) {
+            let (p, q) = ((p.0 - a.0, p.1 - a.1), (q.0 - b.0, q.1 - b.1));
+            along += p.0 * q.0 + p.1 * q.1;
+            across += p.0 * q.1 - p.1 * q.0;
+        }
+        across.atan2(along).to_degrees()
+    }
+    /// How hard it's turned now, from -1 (left) to 1. 0 for as long as it's held about level.
+    fn next(&mut self, h: &Hand, full: TurnFit, arm: &mut Arm, now: f64) -> f32 {
+        let dt = ((now - self.t) as f32).clamp(1e-3, 0.2);
+        self.t = now;
+        self.angle += (1.0 - (-dt / 0.045).exp()) * (self.turned(h) - self.angle);
+        if now - self.since < SETTLE {
+            self.rest += (1.0 - (-dt / 0.08).exp()) * (self.angle - self.rest);
+            self.wrist = h.pts[0].0;
+            return 0.0;
+        }
+        let wrist = h.pts[0].0;
+        self.recent.push_back((now, self.angle, wrist));
+        while self.recent.front().is_some_and(|r| now - r.0 > TURNED_WITHIN) { self.recent.pop_front(); }
+        let range = |of: fn(&(f64, f32, f32)) -> f32| self.recent.iter().map(of).fold(f32::MIN, f32::max) - self.recent.iter().map(of).fold(f32::MAX, f32::min);
+        let settled = self.recent.len() > 3 && range(|r| r.1) < SETTLED.0 && range(|r| r.2) < SETTLED.1 * self.size;
+        // An arm swinging from the elbow tilts the hand along; one moving from the shoulder doesn't. Anywhere between is level.
+        let size = self.size;
+        let from = |w: f32| ((wrist - w) / size / FOREARM).atan().to_degrees();
+        let (swing, (least, most, likely)) = (from(self.wrist), arm.share());
+        self.were.retain(|w| now < w.2);
+        let (low, high) = self.were.iter().map(|w| w.0 + likely * from(w.1)).chain([self.rest + least * swing, self.rest + most * swing]).fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(v), b.max(v)));
+        let side = if self.angle > (low + high) / 2.0 { self.little } else { -self.little };
+        let full = if side > 0.0 { full.outward } else { full.inward };
+        let dead = (0.46 * full).clamp(8.0, 11.5);
+        let past = self.angle - self.angle.clamp(low - dead, high + dead);
+        if past == 0.0 || settled && self.back.is_some() {
+            let was_out = std::mem::take(&mut self.out);
+            self.back = None;
+            if settled {
+                if !was_out { arm.learn(self.angle - self.rest, swing) }
+                if (self.angle - self.rest).abs() > RESETTLED { self.were.push((self.rest, self.wrist, now + WAS_LEVEL)); self.rest = self.angle }
+                self.rest += (self.angle - self.rest) * (1.0 - (-dt / SAG_EASE).exp());
+                self.wrist = wrist;
+            }
+            return 0.0;
+        }
+        let way = past.signum();
+        let farthest = self.recent.iter().map(|r| way * r.1).fold(f32::MIN, f32::max);
+        let at = way * self.angle;
+        match self.back {
+            Some(b) if at > b + TURNED_BACK => self.back = None,
+            Some(b) => { self.back = Some(b.min(at)); return 0.0 }
+            None if farthest - at > TURNED_BACK => { self.back = Some(at); return 0.0 }
+            None => {}
+        }
+        self.out = true;
+        way * (past.abs() / (full - dead)).min(1.0).powf(1.3)
+    }
+}
+/// How far the hand tilts to each side over a recording of pinching, from how it was held at first: towards the
+/// thumb and towards the little finger, in degrees. `None` if there's too little pinching to tell.
+pub fn tilted<'a>(hands: impl Iterator<Item = &'a Hand>) -> Option<TurnFit> {
+    let held: Vec<&Hand> = hands.filter(|h| h.pinch_gap() < 0.45).collect(); // loosely, as yours may be a loose pinch
+    if held.len() < 25 { return None }
+    let d = Dial::new(held[0], 0.0);
+    let v: Vec<f32> = held.iter().map(|h| d.little * d.turned(h)).collect();
+    let middle = |v: &[f32]| { let mut v = v.to_vec(); v.sort_by(f32::total_cmp); v };
+    let rest = middle(&v[..8])[4];
+    // The farthest that lasted a moment, not a single frame's.
+    let v = middle(&v);
+    let few = v.len() / 20;
+    Some(TurnFit { inward: rest - v[few], outward: v[v.len() - 1 - few] - rest })
+}
+/// How far you can comfortably tilt your hand towards your thumb and towards your little finger, in degrees.
+/// That far, the cursor goes at full speed.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TurnFit { pub inward: f32, pub outward: f32 }
+impl Default for TurnFit { fn default() -> Self { TurnFit { inward: 19.0, outward: 26.0 } } }
 
 /// Steadies slow movement and keeps up with fast movement (the "one euro" filter).
 struct Smooth { at: Point, speed: Point, t: f64, cutoff: f32 }
@@ -427,6 +554,7 @@ pub struct Recognizer {
     rest_size: Option<f32>,
     /// And how large it usually looks out in the air, scrolling or moving the cursor, with how many frames say so.
     air_size: Option<(f32, u32)>,
+    arm: Arm,
     /// When a hand last rested on the face.
     last_rest: f64,
     /// The hand followed is resting on the face.
@@ -496,7 +624,7 @@ impl Recognizer {
                      pause_when_away: true, click_finger: ClickFinger::Ring, controls: Controls::default(), tweaks: BTreeMap::new(), fit: Fit::default(), modified: false,
                      modifier_hand: None, wake: Held::default(), paused: false, recording: false, can_discard: false, t: Track::default(),
                      palm_ready: None, pinch: None, last_click: None, own: Held::default(), both: Held::default(),
-                     recent: VecDeque::new(), last_turn: 0.0, away_since: None, blocked: BTreeMap::new(), gait: Gait::new(), near: None, near_hinted: false, last_own: f64::MIN, now: 0.0, face: None, head: None, seen: vec![], rest_size: None, air_size: None, last_rest: f64::MIN, resting: false, passed_over: None, stroke: None }
+                     recent: VecDeque::new(), last_turn: 0.0, away_since: None, blocked: BTreeMap::new(), gait: Gait::new(), near: None, near_hinted: false, last_own: f64::MIN, now: 0.0, face: None, head: None, seen: vec![], rest_size: None, air_size: None, arm: Arm::default(), last_rest: f64::MIN, resting: false, passed_over: None, stroke: None }
     }
 
     /// While dictating, only the end of the gesture, a fist, and start/finish gestures count.
@@ -1078,33 +1206,12 @@ impl Recognizer {
             let c = &self.controls;
             let steady = Steadier::new(hand, sway, now, c.steady_walk, c.steadiness);
             self.pinch = Some(Pinching { flick: None, touch: TOUCH_TIPS.map(|t| Toucher::new(tip_gap(hand, t))), near: None, seen: now, start: steady.raw(hand, sway), steady, moved: false,
-                                         used: false, two: None, two_seen: now, look: None });
+                                         used: false, two: None, two_seen: now, dial: None });
         }
         let two_hands = self.controls.two_hands;
-        let head = self.controls.head_cursor;
         let Some(p) = self.pinch.as_mut() else { return };
         p.seen = now;
         let here = p.steady.raw(hand, sway);
-        // Turning your head moves the cursor to where you look, so it can reach a screen your hand
-        // can't without leaving the picture. Smoothed, with some slack so jitter does nothing.
-        let mut look = 0.0;
-        if let Some(turn) = scene.face.as_ref().filter(|_| head).map(Face::turn) {
-            match &mut p.look {
-                Some(l) if now - l.seen < 0.3 => {
-                    l.turn += 0.35 * (turn - l.turn);
-                    l.seen = now;
-                    let past = (l.turn - l.from).abs() - LOOK_SLACK;
-                    if past > 0.0 {
-                        let step = past * (l.turn - l.from).signum();
-                        l.from += step;
-                        look = step / LOOK_FULL;
-                    }
-                }
-                // A face just found, or found again: start from here rather than jump.
-                _ => p.look = Some(Look { turn, from: turn, seen: now }),
-            }
-        }
-
         // The second hand: pulling apart zooms, moving together drags.
         match scene.other.as_ref().filter(|o| two_hands && shape.is_ok_and(|s| o.pose == s)) {
             Some(o) => {
@@ -1155,6 +1262,18 @@ impl Recognizer {
             // A blink of the other hand going: hold still, unless it was only resting.
             None if matches!(p.two, Some(Two::Deciding { .. } | Two::Zoom { .. })) => return,
             None => {}
+        }
+
+        // Tilting the hand moves the cursor on, to reach further than the arm does. Only with one hand.
+        let (mut turn, mut turning) = (0.0, false);
+        if !self.controls.turn_cursor || p.two.is_some() { p.dial = None } else {
+            let last = p.dial.as_ref().map_or(now, |d| d.t);
+            let d = p.dial.get_or_insert_with(|| Dial::new(hand, now));
+            turning = d.out;
+            turn = d.next(hand, self.fit.turn.unwrap_or_default(), &mut self.arm, now) * (now - last).min(0.1) as f32;
+            // Level again: the hand carries on from here. Its own way back moves nothing.
+            if turning && !d.out { p.start = here; p.steady.restart(hand, sway, now) }
+            turning = d.out;
         }
 
         // Touching the little finger to the pinch clicks, the middle finger right clicks, once per touch.
@@ -1220,7 +1339,7 @@ impl Recognizer {
             if waiting { return }
         }
         if !p.moved {
-            if dist(p.start, here) < CURSOR_START && look == 0.0 { return }
+            if dist(p.start, here) < CURSOR_START && turn == 0.0 { return }
             p.moved = true;
             p.steady.restart(hand, sway, now); // start from here, so the cursor doesn't jump
             events.push(Event::Grab);
@@ -1228,9 +1347,10 @@ impl Recognizer {
         }
         let before = p.steady.at();
         let after = p.steady.next(hand, sway, now);
-        let (dx, dy) = (after.0 - before.0, after.1 - before.1);
+        // Tilting takes the palm along sideways a little, there and back, which isn't meant.
+        let (dx, dy) = (if turning { 0.0 } else { after.0 - before.0 }, after.1 - before.1);
         if dx.hypot(dy) > 1e-4 { events.push(Event::Move(dx, dy)) }
-        if look != 0.0 { events.push(Event::Look(look)) }
+        if turn != 0.0 { events.push(Event::Turn(turn)) }
     }
 
     fn let_go(&mut self, events: &mut Vec<Event>) {

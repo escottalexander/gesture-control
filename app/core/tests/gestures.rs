@@ -130,7 +130,7 @@ impl Player {
     }
     fn hold2(&mut self, seconds: f64, a: H, b: H) { for _ in 0..(seconds * 30.0).round() as i32 { self.step2(Some(a), Some(b)) } }
     /// Events without the cursor's many small steps.
-    fn main_events(&self) -> Vec<Event> { self.events.iter().filter(|e| !matches!(e, Event::Move(..) | Event::Look(_))).copied().collect() }
+    fn main_events(&self) -> Vec<Event> { self.events.iter().filter(|e| !matches!(e, Event::Move(..) | Event::Turn(_))).copied().collect() }
     fn carry_out(&mut self, effects: Vec<Effect>) {
         for e in effects {
             let reply = match &e {
@@ -868,7 +868,7 @@ fn a_real_brushing_swipe_right() {
     let mut events = vec![];
     for f in text.lines().filter_map(Frame::parse) {
         scene = scene.next(&f.raw_hands(), None, f.aspect);
-        events.extend(p.c.rec.update(&scene, 100.0 + f.t).into_iter().filter(|e| !matches!(e, Event::Move(..) | Event::Look(_))));
+        events.extend(p.c.rec.update(&scene, 100.0 + f.t).into_iter().filter(|e| !matches!(e, Event::Move(..) | Event::Turn(_))));
     }
     let rights = events.iter().filter(|e| **e == Event::Do(Gesture::SwipeRight)).count();
     assert!(rights >= 8, "{events:?}");
@@ -1111,37 +1111,18 @@ fn dictation_can_drive_any_app() {
 }
 
 #[test]
-fn turning_your_head_moves_the_cursor_when_asked() {
-    let moved = |p: &Player| p.log.iter().fold(0.0, |s, e| if let Effect::MoveCursor { x, .. } = e { s + x } else { s });
-    let turn_head = |p: &mut Player, from: f32, to: f32| {
-        for k in 0..=20 { p.face = Some(face(from + (to - from) * k as f32 / 20.0)); p.step(Some(PINCH)) }
-        p.hold(0.4, PINCH);
-    };
-    // Off at first: turning your head while pinching moves nothing.
-    let mut p = Player::awake();
-    p.hold(0.4, PINCH);
-    turn_head(&mut p, 0.0, 2.0);
-    assert_eq!(moved(&p), 0.0);
-    // On: looking right moves it right, looking back brings it back.
-    let mut p = Player::awake();
-    p.c.rec.controls.head_cursor = true;
-    p.c.config.controls.head_cursor = true;
-    p.hold(0.4, PINCH);
-    turn_head(&mut p, 0.0, 2.0);
-    let right = moved(&p);
-    assert!(right > 300.0, "{right}");
-    turn_head(&mut p, 2.0, 0.0);
-    assert!(moved(&p).abs() < 0.25 * right, "most of the way back: {}", moved(&p));
-    // A head that keeps jittering doesn't drift the cursor.
-    let jitter = |p: &mut Player| for k in 0..60 { p.face = Some(face(if k % 2 == 0 { 0.1 } else { -0.1 })); p.step(Some(PINCH)) };
-    jitter(&mut p);
-    p.log.clear();
-    jitter(&mut p);
-    assert!(moved(&p).abs() < 5.0, "{}", moved(&p));
-    // Without a pinch, turning your head does nothing.
-    p.hold(0.5, PALM); p.log.clear();
-    for k in 0..=20 { p.face = Some(face(0.1 * k as f32)); p.step(Some(PALM)) }
-    assert_eq!(moved(&p), 0.0);
+fn someone_who_followed_their_head_is_told_once() {
+    let old = |on: bool| format!("version = 4\n[controls]\nhead_cursor = {on}\nsteadiness = 0.7\n[motion]\nhead_speed = 2500.0\ncursor_speed = 500.0");
+    let mut c = Config::parse(&old(true)).unwrap();
+    assert!(c.head_cursor_gone && c.controls.turn_cursor && c.controls.steadiness == 0.7 && c.motion.cursor_speed == 500.0);
+    // Until they've said they saw it, saving anything else keeps the message.
+    let saved = toml::to_string_pretty(&c).unwrap();
+    assert!(!saved.contains("head_cursor =") && !saved.contains("head_speed") && Config::parse(&saved).unwrap().head_cursor_gone);
+    c.head_cursor_gone = false;
+    let saved = toml::to_string_pretty(&c).unwrap();
+    assert!(!saved.contains("head_") && !Config::parse(&saved).unwrap().head_cursor_gone);
+    // Nobody else hears of it.
+    assert!(!Config::parse(&old(false)).unwrap().head_cursor_gone && !Config::parse("version = 4").unwrap().head_cursor_gone && !Config::default().head_cursor_gone);
 }
 
 #[test]

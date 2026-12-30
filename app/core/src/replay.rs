@@ -37,7 +37,7 @@ pub fn replay(text: &str, config: &Config, front: &str) -> Replay {
             match e {
                 Event::Scroll(v) if v > 0.0 => out.scrolled.0 += dt,
                 Event::Scroll(_) => out.scrolled.1 += dt,
-                Event::Move(..) | Event::Look(_) => {}
+                Event::Move(..) | Event::Turn(_) => {}
                 e => out.events.push((f.t, e)),
             }
             let _ = c.on_event(e, t);

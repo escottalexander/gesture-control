@@ -246,10 +246,10 @@ impl Engine {
         // Before anything this frame, so the moment practice is finished is noticed straight away.
         let was = self.practice.as_ref().is_some_and(|p| p.finished);
         for event in self.ctl.rec.update(&self.scene, now) {
-            let small = matches!(event, Event::Move(..) | Event::Look(_) | Event::Scroll(_));
-            if !matches!(event, Event::Move(..) | Event::Look(_) | Event::End(_)) { self.last = Some((event, Instant::now())) }
+            let small = matches!(event, Event::Move(..) | Event::Turn(_) | Event::Scroll(_));
+            if !matches!(event, Event::Move(..) | Event::Turn(_) | Event::End(_)) { self.last = Some((event, Instant::now())) }
             if self.replay.is_some() && !small { eprintln!("replay {now:.1}s: {event:?} in {}", self.front) }
-            if !small && !matches!(event, Event::Move(..) | Event::Look(_)) {
+            if !small && !matches!(event, Event::Move(..) | Event::Turn(_)) {
                 self.logged += 1;
                 self.log.push_back(Logged { n: self.logged, t: now, event, app: self.front.clone() });
                 if self.log.len() > 300 { self.log.pop_front(); }

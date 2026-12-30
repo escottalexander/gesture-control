@@ -319,8 +319,8 @@ fn tools() -> Vec<Value> {
              json!({"bundle_id": bundle, "action": action}), &["bundle_id", "action"]),
         tool("add_app", "Gives an app its own gesture settings, empty or from a starter set.", json!({"bundle_id": bundle, "starter": {"type": "string", "enum": starter_ids}}), &["bundle_id"]),
         tool("remove_app", "Removes an app's own gesture settings, so it uses the shared ones.", json!({"bundle_id": {"type": "string"}}), &["bundle_id"]),
-        tool("get_settings", "All other settings: controls (turning on and off, cursor, clicking, scrolling, modifier hand, follow my head), timing, motion, dictation, panel and camera. Gesture actions are in list_gestures.", json!({}), &[]),
-        tool("update_settings", "Changes settings by their dotted names from get_settings, such as {\"controls.head_cursor\": true, \"timing.wake_hold\": 1.2, \"dictation.with\": \"keys\"}. null returns one to its default.",
+        tool("get_settings", "All other settings: controls (turning on and off, cursor, clicking, scrolling, modifier hand, tilting the hand to move the cursor on), timing, motion, dictation, panel and camera. Gesture actions are in list_gestures.", json!({}), &[]),
+        tool("update_settings", "Changes settings by their dotted names from get_settings, such as {\"controls.turn_cursor\": false, \"timing.wake_hold\": 1.2, \"dictation.with\": \"keys\"}. null returns one to its default.",
              json!({"changes": {"type": "object"}}), &["changes"]),
         tool("update_gesture", "Tunes one gesture: switch it off, how long to hold it (seconds), how far to swipe (palm lengths), how forgiving one of your own is (leeway: below 1 stricter, above 1 looser), only_mine (only your recorded version counts), or rename one of your own. null returns a value to the shared setting.",
              json!({"gesture": gesture, "off": {"type": ["boolean", "null"]}, "hold": {"type": ["number", "null"]}, "distance": {"type": ["number", "null"]},
@@ -330,7 +330,7 @@ fn tools() -> Vec<Value> {
              json!({"name": {"type": "string"}, "parts": {"type": "string", "enum": ["one-hand", "two-hands", "face", "hand-and-face"]},
                     "kind": {"type": "string", "enum": ["hold", "move"], "description": "hold: a shape held still. move: a movement."},
                     "replaces": gesture, "action": action}), &["name", "parts", "kind"]),
-        tool("fit_to_person", "Fits the limits of the basic gestures to the person: they do each swipe three times, a few everyday movements that shouldn't count, then the other gestures, about two minutes in all, following beeps and the floating panel. Use it when gestures are hard to do or ordinary movements set them off. Tell the person first. Returns after at most 4 minutes; nothing changes until keep_fit. With only=\"resting\" they just rest their chin or cheek on a hand twice, about 20 seconds, for when that sets something off; everything fitted before stays.", json!({"only": {"type": "string", "enum": ["resting"]}}), &[]),
+        tool("fit_to_person", "Fits the limits of the basic gestures to the person: they do each swipe three times, a few everyday movements that shouldn't count, then the other gestures, about two minutes in all, following beeps and the floating panel. Use it when gestures are hard to do or ordinary movements set them off. Tell the person first. Returns after at most 4 minutes; nothing changes until keep_fit. With only=\"resting\" they just rest their chin or cheek on a hand twice, about 20 seconds, for when that sets something off; with only=\"tilting\" they pinch and tilt their hand to each side twice, to learn how far is comfortable for moving the cursor on. Everything fitted before stays.", json!({"only": {"type": "string", "enum": ["resting", "tilting"]}}), &[]),
         tool("get_fit", "The limits fitted to the person, any waiting to be kept, and how far a recording has got.", json!({}), &[]),
         tool("keep_fit", "Keeps the limits just fitted.", json!({}), &[]),
         tool("reset_fit", "Throws away fitted limits, kept or waiting, and goes back to the standard ones.", json!({}), &[]),
@@ -665,11 +665,13 @@ fn call(name: &str, args: &Value, jobs: &Jobs) -> Answer {
             if result.get("still_recording").is_some() { Ok(result) } else { on_main(jobs, |e, _| draft_json(e, false)) }
         }
         "fit_to_person" => {
-            let resting = match opt(args, "only").as_deref() { None => false, Some("resting") => true, Some(o) => return Err(format!("\"only\" can be resting, not \"{o}\"")) };
+            use gesture_core::fit::{Ask, REST, steps};
+            let only = match opt(args, "only").as_deref() { None => None, Some("resting") => Some(REST), Some("tilting") => Some(Ask::Tilt), Some(o) => return Err(format!("\"only\" can be resting or tilting, not \"{o}\"")) };
             on_main(jobs, move |e, cx| {
                 if e.camera != CameraState::On { return Err(format!("The camera is {}", camera(e))) }
                 if matches!(e.mode, Mode::Create(_) | Mode::Fit(_)) { return Err("Something is already being recorded".to_string()) }
-                if resting { e.start_fitting_just(gesture_core::fit::REST, cx) } else { e.start_fitting(cx) }
+                if only.is_some_and(|a| !steps(&e.ctl.config).contains(&a)) { return Err("That is switched off in the settings, so there is nothing to fit".to_string()) }
+                match only { Some(a) => e.start_fitting_just(a, cx), None => e.start_fitting(cx) }
                 Ok(())
             })??;
             let until = Instant::now() + Duration::from_secs(240);
@@ -791,7 +793,7 @@ fn call(name: &str, args: &Value, jobs: &Jobs) -> Answer {
 }
 
 /// Settings that have tools of their own.
-const HIDDEN: &[&str] = &["version", "everywhere", "everywhere_modified", "apps", "combos", "tweaks", "custom"];
+const HIDDEN: &[&str] = &["version", "head_cursor_gone", "everywhere", "everywhere_modified", "apps", "combos", "tweaks", "custom"];
 
 fn update_settings(c: &mut Config, changes: &Map<String, Value>) -> Answer {
     let mut doc = toml::Value::try_from(&*c).map_err(|e| e.to_string())?;

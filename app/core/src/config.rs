@@ -335,13 +335,13 @@ pub struct Controls {
     pub steady_walk: bool,
     /// 0 follows every movement, 1 is the steadiest.
     pub steadiness: f32,
-    /// While holding the cursor, turning your head moves it left and right, to where you look.
-    pub head_cursor: bool,
+    /// While holding the cursor, tilting your hand left or right moves it on that way.
+    pub turn_cursor: bool,
 }
 impl Default for Controls {
     fn default() -> Self {
         Controls { turn_on: None, curl_off: true, cursor: None, two_hands: true, right_click: true, scroll_with: ScrollWith::Point, modifier: Modifier::Fist,
-                   steady_walk: true, steadiness: 0.5, head_cursor: false }
+                   steady_walk: true, steadiness: 0.5, turn_cursor: true }
     }
 }
 
@@ -378,9 +378,8 @@ pub struct Motion {
     pub scroll_speed: f32,
     /// Screen points the cursor moves per palm length.
     pub cursor_speed: f32,
-    /// Screen points the cursor moves as your head turns from facing the camera to looking well
-    /// to one side (about 40 degrees).
-    pub head_speed: f32,
+    /// Screen points a second the cursor goes with your hand tilted as far as is comfortable.
+    pub turn_speed: f32,
 }
 impl Motion {
     /// Where the swipe distance slider is, compared with where it starts out. Fitted distances follow it.
@@ -393,7 +392,7 @@ impl Motion {
 }
 impl Default for Motion {
     fn default() -> Self {
-        Motion { swipe_distance: 1.1, swipe_window: 0.4, swipe_cooldown: 1.0, swipe_speed: 5.5, swipe_quick: 10.0, swipe_in_front: 0.6, swipe_lean: 30.0, scroll_speed: 1400.0, cursor_speed: 420.0, head_speed: 1600.0 }
+        Motion { swipe_distance: 1.1, swipe_window: 0.4, swipe_cooldown: 1.0, swipe_speed: 5.5, swipe_quick: 10.0, swipe_in_front: 0.6, swipe_lean: 30.0, scroll_speed: 1400.0, cursor_speed: 420.0, turn_speed: 1800.0 }
     }
 }
 
@@ -409,6 +408,9 @@ pub struct Config {
     /// The offer to set up dictation was turned down.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub skip_dictation_setup: bool,
+    /// Used to move the cursor by turning the head, and hasn't been told yet what replaced that.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub head_cursor_gone: bool,
     /// Ignore gestures while your head is turned away.
     pub pause_when_away: bool,
     /// The floating panel in the corner of the screen. Hidden, it still shows every gesture when asked.
@@ -515,7 +517,7 @@ impl Default for Config {
             version: VERSION,
             camera: String::new(),
             dictation: Dictation::default(),
-            skip_dictation_setup: false,
+            skip_dictation_setup: false, head_cursor_gone: false,
             timing: Timing::default(),
             motion: Motion::default(),
             fit: Fit::default(),
@@ -589,6 +591,7 @@ impl Config {
     }
     pub fn parse(text: &str) -> Result<Config, String> {
         let mut c: Config = read_retiring(&built_ins_retired(text)?)?;
+        c.head_cursor_gone |= followed_head(text);
         if c.version < 1 { for (g, a) in newer_gestures() { c.everywhere.entry(g).or_insert(a); } }
         // Flicking the ring finger was the default but hardly ever caught; touching the pinky is.
         if c.version < 2 && c.click_finger == ClickFinger::Ring { c.click_finger = ClickFinger::Touch }
@@ -654,6 +657,11 @@ fn built_ins_retired(text: &str) -> Result<String, String> {
         d.insert("name".into(), "Hex".into());
     }
     toml::to_string(&v).map_err(|e| e.to_string())
+}
+/// The cursor followed the head once, if asked to.
+fn followed_head(text: &str) -> bool {
+    let v: Option<toml::Value> = toml::from_str(text).ok();
+    v.as_ref().and_then(|v| v.get("controls")?.get("head_cursor")?.as_bool()) == Some(true)
 }
 fn read_retiring<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String> {
     fn mentions(v: &toml::Value) -> bool {

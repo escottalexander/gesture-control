@@ -536,3 +536,127 @@ pub fn real(p: Person, kind: &'static str, place: Place, d: &mut Dice) -> Trial 
     let frames = s.frames(d);
     Trial { kind, want: vec![], onset, frames, person: p }
 }
+
+/// How someone holds the cursor and tilts their hand, in degrees and palm lengths.
+#[derive(Clone, Copy, Debug)]
+pub struct Tilter {
+    /// How far they tilt when they mean it, towards the thumb and the little finger. Wrists bend about 20 and 30
+    /// degrees that way at most without strain.
+    pub inward: f32, pub outward: f32,
+    /// Leans the hand rests at.
+    pub rest: f32,
+    /// How much of an arm's sideways swing comes from the elbow, tilting the hand along: 0 to 1; and its forearm.
+    pub elbow: f32, pub forearm: f32,
+    /// How loosely the wrist hangs: how far it tilts, turns and nods by itself from one move to the next.
+    pub loose: f32,
+}
+impl Tilter {
+    pub fn any(d: &mut Dice) -> Tilter { Tilter { inward: d.between(14.0, 24.0), outward: d.between(19.0, 34.0), rest: d.between(-14.0, 14.0), elbow: d.between(0.0, 1.0), forearm: d.between(2.5, 3.1), loose: d.between(1.0, 6.0) } }
+}
+
+/// Holding the cursor. `ORDINARY` mustn't count as tilting the hand; the rest are meant.
+pub const ORDINARY: [&str; 4] = ["pointing about", "far and fast", "drifting off", "clicking"];
+pub const TILTS: [&str; 4] = ["tilt out", "tilt in", "reach and tilt", "tilt on the way"];
+
+/// `tilts` are the moments a tilt begins, begins to go back, and is level again, and which way it goes: 1 is right.
+pub struct Held { pub frames: Vec<Frame>, pub tilts: Vec<(f32, f32, f32, f32)>, pub from: f32 }
+
+pub fn cursor(p: Person, w: Tilter, kind: &str, d: &mut Dice) -> Held {
+    let mut s = Script::new(p);
+    let (ring, size) = (h3::pinch(), p.near_size());
+    let home = (p.head.0 + p.side() * d.between(0.5, 1.1) * p.face, (p.head.1 + d.between(0.4, 1.1) * p.face).min(0.72));
+    // From where the wrist is and how the hand leans (little finger's side positive) to a key.
+    let put = |s: &mut Script, after: f32, wrist: P, lean: f32, wobble: (f32, f32), bend: [[f32; 3]; 4]| {
+        let (sin, cos) = (-lean).to_radians().sin_cos();
+        let at = (wrist.0 - p.side() * 0.5 * sin * size, wrist.1 - 0.5 * cos * size);
+        s.key(after, at, size, bend, [-lean, -8.0 + wobble.0, -25.0 + wobble.1]);
+    };
+    let base = (home.0, home.1 + 0.5 * size);
+    // An arm swinging out (its own side positive) from the elbow leans the hand out too.
+    // Not quite the same share of it each time.
+    let swing = |x: f32, d: &mut Dice| (w.elbow + d.between(-0.25, 0.25)).clamp(0.0, 1.0) * (x / w.forearm).atan().to_degrees();
+    s.start_below(home.0, ring.fingers, [-w.rest, -30.0, -25.0]);
+    s.thumb = ring.thumb;
+    put(&mut s, d.between(0.4, 0.6), base, w.rest + d.between(-2.0, 2.0), (0.0, 0.0), ring.fingers);
+    s.hold(d.between(0.3, 0.6));
+    let from = s.t;
+    let (mut tilts, mut touches) = (vec![], vec![]);
+    if TILTS.contains(&kind) {
+        // Pointing about a little first.
+        for x in [d.between(0.4, 1.2), d.between(-1.2, -0.4), d.between(0.3, 1.2), d.between(-1.0, 1.0), 0.0] {
+            let lean = w.rest + swing(x, d) + d.between(-0.5, 0.5) * w.loose;
+            put(&mut s, d.between(0.4, 0.9), (base.0 + p.side() * x * size, base.1 + d.between(-0.3, 0.3) * size), lean, (0.0, 0.0), ring.fingers);
+            s.hold(d.between(0.3, 0.8));
+        }
+    }
+    match kind {
+        "tilt out" | "tilt in" | "reach and tilt" | "tilt on the way" => {
+            let (mut x, mut go, mut lean) = (0.0f32, 0.0f32, 0.0);
+            // Tilting before the arm has got there, the way it's going.
+            if kind == "tilt on the way" { go = d.between(0.3, 1.2) * if d.chance(0.5) { 1.0 } else { -1.0 } }
+            if kind == "reach and tilt" { x = d.between(0.4, 1.3) * if d.chance(0.5) { 1.0 } else { -1.0 }; lean = swing(x, d); put(&mut s, d.between(0.4, 0.8), (base.0 + p.side() * x * size, base.1 + d.between(-0.4, 0.3) * size), w.rest + lean, (0.0, 0.0), ring.fingers); s.hold(d.between(0.1, 0.5)); }
+            // On the way they were going, or either way.
+            let out = match kind { "tilt out" => true, "tilt in" => false, _ => x + go > 0.0 };
+            let far = if out { w.outward } else { -w.inward } * d.between(0.85, 1.1);
+            let level = w.rest + if go == 0.0 { lean } else { swing(go, d) };
+            let here = (base.0 + p.side() * (x + go) * size, s.keys.last().unwrap().at.1 + 0.5 * size);
+            let begun = s.t;
+            put(&mut s, d.between(0.2, 0.45), here, level + far, (d.between(-6.0, 6.0), d.between(-10.0, 10.0)), ring.fingers);
+            s.hold(d.between(0.5, 1.6));
+            let back = s.t;
+            put(&mut s, d.between(0.15, 0.35), here, level + d.between(-3.0, 3.0), (0.0, 0.0), ring.fingers);
+            tilts.push((begun, back, s.t, if out { p.side() } else { -p.side() }));
+            s.hold(1.0);
+        }
+        _ => {
+            let mut rest = w.rest;
+            while s.t < from + 20.0 {
+                let far = if kind == "far and fast" { 1.8 } else if kind == "clicking" { 0.7 } else { 1.2 };
+                let (x, y) = (d.between(-far, far), d.between(-0.5 * far, 0.35 * far));
+                if kind == "drifting off" { rest = (rest + d.between(-4.0, 4.0)).clamp(w.rest - 9.0, w.rest + 9.0) }
+                let lean = rest + swing(x, d) + d.between(-w.loose, w.loose) + d.between(0.0, 4.0) * y;
+                let to = (base.0 + p.side() * x * size, base.1 + y * size);
+                let wobble = (d.between(-2.0, 2.0) * w.loose, d.between(-3.0, 3.0) * w.loose);
+                put(&mut s, if kind == "far and fast" { d.between(0.25, 0.5) } else { d.between(0.35, 1.1) }, to, lean, wobble, ring.fingers);
+                s.hold(d.between(0.05, 0.9));
+                if kind == "clicking" {
+                    // The little finger comes over to the pinch and goes back; the hand rocks a little with it.
+                    touches.push(s.t);
+                    put(&mut s, 0.14, to, lean + d.between(-3.0, 3.0), wobble, ring.fingers); s.hold(0.08);
+                    put(&mut s, 0.16, to, lean, wobble, ring.fingers); s.hold(0.25);
+                }
+            }
+        }
+    }
+    // Letting go: the fingers open before the hand drops.
+    let k = *s.keys.last().unwrap();
+    s.key(0.15, k.at, size, FLAT, k.turn).hold(0.3);
+    s.leave_below(0.5, home.0);
+    let mut frames = s.frames(d);
+    for f in &mut frames {
+        let Some((v, _)) = f.hands.first_mut() else { continue };
+        let Some(t) = touches.iter().map(|t| f.t as f32 - t).find(|t| (0.0..0.38).contains(t)) else { continue };
+        let near = (t / 0.14).min((0.38 - t) / 0.16).clamp(0.0, 1.0);
+        for k in 0..2 {
+            let to = (v[2 * 4 + k] + v[2 * 8 + k]) / 2.0;
+            let knuckle = v[2 * 17 + k];
+            for (i, along) in [(18, 0.4), (19, 0.75), (20, 0.96)] { let q = &mut v[2 * i + k]; *q += near * (knuckle + along * (to - knuckle) - *q) }
+        }
+    }
+    Held { frames, tilts, from }
+}
+
+/// Pinching, then tilting as far as feels easy to one side and the other, as asked for when fitting.
+pub fn both_ways(p: Person, w: Tilter, d: &mut Dice) -> Vec<Frame> {
+    let mut s = Script::new(p);
+    let (ring, size) = (h3::pinch(), p.near_size());
+    let wrist = (p.head.0 + p.side() * 0.7 * p.face, (p.head.1 + 0.7 * p.face).min(0.72) + 0.5 * size);
+    s.thumb = ring.thumb;
+    let mut to = |s: &mut Script, after: f32, lean: f32| {
+        let lean = lean + d.between(-1.5, 1.5);
+        let (sin, cos) = (-lean).to_radians().sin_cos();
+        s.key(after, (wrist.0 - p.side() * 0.5 * sin * size, wrist.1 - 0.5 * cos * size), size, ring.fingers, [-lean, -8.0, -25.0]);
+    };
+    for (after, lean, hold) in [(0.0, 0.0, 0.9), (0.4, w.outward, 0.5), (0.5, 0.0, 0.2), (0.4, -w.inward, 0.5), (0.4, 0.0, 1.5)] { to(&mut s, after, w.rest + lean); s.hold(hold); }
+    s.frames(d)
+}

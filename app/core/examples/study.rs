@@ -22,7 +22,7 @@ fn main() {
     for f in text.lines().filter_map(Frame::parse) {
         scene = scene.next(&f.raw_hands(), f.face(), f.aspect);
         let t = 100.0 + f.t;
-        let events: Vec<Event> = c.rec.update(&scene, t).into_iter().filter(|e| !matches!(e, Event::Move(..) | Event::Look(_) | Event::Scroll(_))).collect();
+        let events: Vec<Event> = c.rec.update(&scene, t).into_iter().filter(|e| !matches!(e, Event::Move(..) | Event::Turn(_) | Event::Scroll(_))).collect();
         let hand = scene.hand.as_ref().map_or("-".to_string(), |h| {
             let (x, y) = h.center();
             format!("{:<6} x {:>6.2} y {:>6.2} palm {:.3}", h.pose.label(), x / h.scale, y / h.scale, h.scale)
