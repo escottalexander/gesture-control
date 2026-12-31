@@ -130,8 +130,8 @@ const TUNERS: [Change; 11] = [
     ("Cursor speed", "", "", 100.0, 1200.0, 20.0, |c| c.motion.cursor_speed, |c, v| c.motion.cursor_speed = v),
     ("Cursor steadiness", "Higher is steadier but a little slower to follow.", "", 0.0, 1.0, 0.05,
      |c| c.controls.steadiness, |c, v| c.controls.steadiness = v),
-    ("Turning speed", "How fast the cursor goes with your hand turned all the way while pinching.", " pt/s", 400.0, 5000.0, 100.0,
-     |c| c.motion.turn_speed, |c, v| c.motion.turn_speed = v),
+    ("Turning distance", "How far the cursor goes when you turn your hand as far as is comfortable while pinching. A laptop's screen is about 1500 wide. Lower is finer.", " pt", 300.0, 5000.0, 100.0,
+     |c| c.motion.turn_distance, |c, v| c.motion.turn_distance = v),
     ("Hold fingers", "How long to hold up fingers, both palms or one of your own gestures.", "s", 0.15, 1.5, 0.05,
      |c| c.timing.count_hold as f32, |c, v| c.timing.count_hold = v as f64),
     ("Hold thumbs up", "This sends things, so keep it fairly long.", "s", 0.3, 2.0, 0.05,
@@ -816,7 +816,7 @@ impl Editor {
                     .child(div().flex().flex_wrap().gap_1().children(ScrollWith::ALL.into_iter().enumerate().map(|(i, s)| Button::new(("scroll", i)).small().label(s.name())
                         .map(|b| if s == c.scroll_with { b.primary() } else { b.outline() }).disabled(locked)
                         .on_click(cx.listener(move |me, _, _, cx| me.change_controls(cx, |c| c.scroll_with = s)))))).into_any_element(),
-                row("Turn to go further", "While holding the cursor, turn your hand to the right or left, as if around a pole standing up through it, and the cursor keeps going that way, to reach another screen without moving your arm. How fast is under Tuning.")
+                row("Turn to move further", "While holding the cursor, turn your hand to the right or left, as if around a pole standing up through it, and the cursor goes that way by as much as you turn. Hold still and it stays, turn back and it comes back. How far is under Tuning.")
                     .child(toggle("turn", c.turn_cursor, |c, on| c.turn_cursor = on, cx)).into_any_element(),
                 row("Steady while walking", "Senses the rhythm of your steps and moves the cursor with your hand relative to your head. Standing still, moving your head moves nothing. Steadiness itself is under Tuning.")
                     .child(toggle("steady", c.steady_walk, |c, on| c.steady_walk = on, cx)).into_any_element(),
@@ -1248,7 +1248,7 @@ impl Render for Editor {
                     .children(e.lines().last().filter(|_| e.lines().count() > 1).map(|l| div().child(l.to_string()))))
                 .child(Button::new("retry").small().outline().label("Try again").on_click(cx.listener(|me, _, _, cx| me.engine.update(cx, |e, cx| e.reload(cx)))))))
             .when(headless, |d| d.child(div().flex().items_center().gap_3().px_4().py_2().bg(primary.opacity(0.12))
-                .child(div().flex_1().min_w_0().text_sm().child("The cursor no longer follows your head. Instead, turn your hand to the right or left while you pinch, as if around a pole standing up through it: the cursor keeps going that way until you turn back."))
+                .child(div().flex_1().min_w_0().text_sm().child("The cursor no longer follows your head. Instead, turn your hand to the right or left while you pinch, as if around a pole standing up through it: the cursor goes that way by as much as you turn."))
                 .child(Button::new("head-gone").small().outline().label("Got it").on_click(cx.listener(|me, _, _, cx| me.engine.update(cx, |e, cx| e.edit(cx, |c| c.head_cursor_gone = false)))))))
             .children(update)
             .children(unsaved.map(|e| div().px_4().py_2().text_sm().bg(danger.opacity(0.15)).child(e)))

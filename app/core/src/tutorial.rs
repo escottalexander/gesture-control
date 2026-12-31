@@ -52,7 +52,7 @@ impl Step {
     pub fn complete(self, config: &Config) -> String {
         match self {
             Step::TurnOn => "Gestures are on. Raise your hand like that whenever you want them.".into(),
-            Step::Cursor => if config.controls.turn_cursor { "You moved the cursor with your hand. To go further, turn your hand to one side, as if around an upright pole." } else { "You moved the cursor with your hand." }.into(),
+            Step::Cursor => if config.controls.turn_cursor { "You moved the cursor with your hand. Turning your hand to one side, as if around an upright pole, moves it further that way." } else { "You moved the cursor with your hand." }.into(),
             Step::Click => "You clicked by pinching.".into(),
             Step::RightClick => "You right clicked and opened the file's menu.".into(),
             Step::Scroll => "You scrolled to the bottom of the page.".into(),

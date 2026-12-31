@@ -205,7 +205,7 @@ impl Controller {
                 let speed = self.config.motion.cursor_speed * boost;
                 self.out.push(Effect::MoveCursor { x: x * speed, y: y * speed, dragging: self.dragging });
             }
-            Event::Turn(t) => self.out.push(Effect::MoveCursor { x: t * self.config.motion.turn_speed, y: 0.0, dragging: self.dragging }),
+            Event::Turn(t) => self.out.push(Effect::MoveCursor { x: t * self.config.motion.turn_distance, y: 0.0, dragging: self.dragging }),
             Event::Release => self.message = "Touch your pinky to the pinch to click".into(),
             Event::Click(n) => {
                 self.message = if n > 1 { "Double click" } else { "Click" }.into();

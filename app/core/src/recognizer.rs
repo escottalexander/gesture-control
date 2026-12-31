@@ -21,7 +21,7 @@ pub enum Event {
     /// A pinch took hold of the cursor, moved it (in palm lengths), and let go.
     Grab,
     Move(f32, f32),
-    /// The hand is turned to one side while holding the cursor: for how many seconds at full speed, right positive.
+    /// The hand turned a bit further while holding the cursor: how much of a comfortable turn, right positive.
     Turn(f32),
     Release,
     /// A quick pinch. 2 is a double click.
@@ -47,6 +47,8 @@ const DISCARD_HOLD: f64 = 0.6;
 const AWAY_TURN: f32 = 0.45;
 /// A pinch must move this far, in palm lengths, before the cursor does.
 const CURSOR_START: f32 = 0.12;
+/// The same for turning, in degrees.
+const TURN_START: f32 = 2.0;
 /// How much a finger's reach must change, as a share of its usual reach, to count as a flick.
 const FLICK: f32 = 0.18;
 /// A flick must be over this soon. Longer is just changing your grip.
@@ -199,7 +201,15 @@ const RESTING: f32 = 1.6;
 /// A finger flicked while pinching: bent and straightened, or the other way round.
 struct Flick { usual: f32, since: Option<f64>, most: f32, frames: u8 }
 
-struct Pinching { flick: Option<Flick>, /** Little and middle fingers. */ touch: [Toucher; 2], /** Since when the cursor has waited for a finger to touch. */ near: Option<f64>, seen: f64, /** Where it began, steadied. */ start: Point, steady: Steadier, moved: bool, used: bool, two: Option<Two>, two_seen: f64, swivel: Option<Swivel> }
+struct Pinching { flick: Option<Flick>, /** Little and middle fingers. */ touch: [Toucher; 2], /** Since when the cursor has waited for a finger to touch. */ near: Option<f64>, seen: f64, /** Where it began, steadied. */ start: Point, steady: Steadier, moved: bool, used: bool, two: Option<Two>, two_seen: f64, swivel: Option<Swivel>, /** How far it has turned before the cursor was grabbed, in degrees. */ turned: f32, /** How far apart thumb and index usually are. */ gap: f32 }
+impl Pinching {
+    /// The cursor carries on from here, without a jump.
+    fn restart(&mut self, hand: &Hand, sway: Point, now: f64) {
+        self.steady.restart(hand, sway, now);
+        if let Some(s) = &mut self.swivel { s.restart(true, now) }
+        self.turned = 0.0;
+    }
+}
 /// Steadies slow movement and keeps up with fast movement (the "one euro" filter).
 struct Smooth { at: Point, speed: Point, t: f64, cutoff: f32 }
 impl Smooth {
@@ -405,6 +415,7 @@ pub struct Recognizer {
     pub gait: Gait,
     /// The latest moment that nearly matched one of your gestures, and when one last went off.
     near: Option<Near>,
+    arm: Arm,
     near_hinted: bool,
     last_own: f64,
     /// The latest frame.
@@ -419,7 +430,6 @@ pub struct Recognizer {
     rest_size: Option<f32>,
     /// And how large it usually looks out in the air, scrolling or moving the cursor, with how many frames say so.
     air_size: Option<(f32, u32)>,
-    arm: Arm,
     /// When a hand last rested on the face.
     last_rest: f64,
     /// The hand followed is resting on the face.
@@ -489,7 +499,7 @@ impl Recognizer {
                      pause_when_away: true, click_finger: ClickFinger::Ring, controls: Controls::default(), tweaks: BTreeMap::new(), fit: Fit::default(), modified: false,
                      modifier_hand: None, wake: Held::default(), paused: false, recording: false, can_discard: false, t: Track::default(),
                      palm_ready: None, pinch: None, last_click: None, own: Held::default(), both: Held::default(),
-                     recent: VecDeque::new(), last_turn: 0.0, away_since: None, blocked: BTreeMap::new(), gait: Gait::new(), near: None, near_hinted: false, last_own: f64::MIN, now: 0.0, face: None, head: None, seen: vec![], rest_size: None, air_size: None, arm: Arm::default(), last_rest: f64::MIN, resting: false, passed_over: None, stroke: None }
+                     recent: VecDeque::new(), last_turn: 0.0, away_since: None, blocked: BTreeMap::new(), gait: Gait::new(), arm: Arm::default(), near: None, near_hinted: false, last_own: f64::MIN, now: 0.0, face: None, head: None, seen: vec![], rest_size: None, air_size: None, last_rest: f64::MIN, resting: false, passed_over: None, stroke: None }
     }
 
     /// While dictating, only the end of the gesture, a fist, and start/finish gestures count.
@@ -1071,7 +1081,7 @@ impl Recognizer {
             let c = &self.controls;
             let steady = Steadier::new(hand, sway, now, c.steady_walk, c.steadiness);
             self.pinch = Some(Pinching { flick: None, touch: TOUCH_TIPS.map(|t| Toucher::new(tip_gap(hand, t))), near: None, seen: now, start: steady.raw(hand, sway), steady, moved: false,
-                                         used: false, two: None, two_seen: now, swivel: None });
+                                         used: false, two: None, two_seen: now, swivel: None, turned: 0.0, gap: hand.pinch_gap() });
         }
         let two_hands = self.controls.two_hands;
         let Some(p) = self.pinch.as_mut() else { return };
@@ -1103,10 +1113,10 @@ impl Recognizer {
                         events.push(Event::DragStart);
                         p.two = Some(Two::Drag);
                         p.moved = true;
-                        p.steady.restart(hand, sway, now);
+                        p.restart(hand, sway, now);
                     } else if mine > 0.5 && other < 0.15 {
                         p.two = Some(Two::Resting);
-                        p.steady.restart(hand, sway, now); // carry on from here, without a jump
+                        p.restart(hand, sway, now); // carry on from here, without a jump
                     }
                     return;
                 }
@@ -1115,13 +1125,13 @@ impl Recognizer {
             None if matches!(p.two, Some(Two::Ignored)) => {
                 if now - p.two_seen < AFTER_ZOOM { return }
                 p.two = None;
-                p.steady.restart(hand, sway, now);
+                p.restart(hand, sway, now);
                 return;
             }
             None if p.two.is_some() && now - p.two_seen > GRACE => {
                 if matches!(p.two, Some(Two::Drag)) { events.push(Event::DragEnd) }
                 p.two = if matches!(p.two, Some(Two::Zoom { .. })) { Some(Two::Ignored) } else { None };
-                p.steady.restart(hand, sway, now);
+                p.restart(hand, sway, now);
                 return;
             }
             // A blink of the other hand going: hold still, unless it was only resting.
@@ -1129,36 +1139,27 @@ impl Recognizer {
             None => {}
         }
 
-        // Turning the hand moves the cursor on, to reach further than the arm does. Only with one hand.
-        let (mut turn, mut turning, mut under_way) = (0.0, false, false);
-        if !self.controls.turn_cursor || p.two.is_some() { p.swivel = None } else {
-            if p.swivel.is_none() { p.swivel = Swivel::new(hand, now) }
-            if let Some(s) = p.swivel.as_mut() {
-                let (last, was_out) = (s.t, s.out);
-                turn = s.next(hand, self.fit.swivel.unwrap_or_default(), &mut self.arm, now) * (now - last).min(0.1) as f32;
-                // Straight again: the hand carries on from here. Its own way back moves nothing.
-                if was_out && !s.out { p.start = here; p.steady.restart(hand, sway, now) }
-                (turning, under_way) = (s.out, s.out || s.under_way());
-            }
-        }
+        // Turning the hand moves the cursor too, by as much as it turns. Only with one hand.
+        if !self.controls.turn_cursor || p.two.is_some() { p.swivel = None }
+        else if p.swivel.is_none() { p.swivel = Swivel::new(hand, now) }
 
-        // Turned, the other fingers only look nearer the pinch, or bent. No clicks until the hand is straight again.
-        if under_way { (p.near, p.flick) = (None, None); for f in &mut p.touch { f.touching = true } }
         // Touching the little finger to the pinch clicks, the middle finger right clicks, once per touch.
         // While one comes over, the cursor waits.
         let using = [self.click_finger == ClickFinger::Touch, self.controls.right_click];
-        if !under_way && using.iter().any(|u| *u) {
+        let mut coming_over = 0.0f32;
+        if using.iter().any(|u| *u) {
             let (mut clicked, mut busy) = (None, false);
             let waited = p.near.is_some_and(|t| now - t > FLICK_WITHIN);
             let touch = [self.fit.touch.unwrap_or(TOUCH), TOUCH];
             for (k, f) in p.touch.iter_mut().enumerate().filter(|(k, _)| using[*k]) {
-                let gap = tip_gap(hand, TOUCH_TIPS[k]);
+                let gap = tip_gap(hand, TOUCH_TIPS[k]) / p.swivel.as_ref().map_or(1.0, |s| s.nearer(TOUCH_TIPS[k]));
                 if f.touching {
                     if gap > UNTOUCH { f.touching = false }
                 } else if gap < touch[k] {
                     f.touching = true;
                     clicked = clicked.or(Some(k));
                 }
+                coming_over = coming_over.max((f.rest - gap) / (f.rest - TOUCH).max(0.1) - 0.1);
                 let coming = gap < f.rest - TOUCH_NEAR * (f.rest - TOUCH);
                 // Halfway there for a while is just a new grip, so it stops holding the cursor up.
                 if coming && !f.touching && waited { f.rest = gap.max(UNTOUCH) }
@@ -1176,15 +1177,15 @@ impl Recognizer {
             if p.near.take().is_some() {
                 // Carry on from here, so the finger's movement doesn't move the cursor.
                 p.start = here;
-                p.steady.restart(hand, sway, now);
+                p.restart(hand, sway, now);
                 return;
             }
         }
         // Flicking a finger clicks. Meanwhile the cursor waits, so the click lands where you aimed.
-        if let Some(reach) = finger_reach(hand, self.click_finger).filter(|_| !under_way) {
+        if let Some(reach) = finger_reach(hand, self.click_finger) {
             let f = p.flick.get_or_insert(Flick { usual: reach, since: None, most: 0.0, frames: 0 });
             let change = (reach - f.usual) / f.usual.max(1e-3);
-            let mut clicked = false;
+            let (mut clicked, mut over) = (false, false);
             match f.since {
                 None if change.abs() > 0.6 * FLICK => (f.since, f.most, f.frames) = (Some(now), change.abs(), 0),
                 None => f.usual += 0.15 * (reach - f.usual),
@@ -1196,18 +1197,24 @@ impl Recognizer {
                         clicked = back && f.most > FLICK && f.frames >= 2 && now - t <= FLICK_WITHIN;
                         if !back { f.usual = reach } // a new grip
                         f.since = None;
-                        // Carry on from here, so the finger's movement doesn't move the cursor.
-                        p.start = here;
-                        p.steady.restart(hand, sway, now);
+                        over = true;
                     }
                 }
             }
             let waiting = f.since.is_some();
+            // Carry on from here, so the finger's movement doesn't move the cursor.
+            if over { p.start = here; p.restart(hand, sway, now) }
             if clicked { p.used = true; let e = self.click(now); events.push(e); return }
             if waiting { return }
         }
+        // Letting go or bringing a finger over makes the hand look turned.
+        let gap = hand.pinch_gap();
+        let opening = ((gap - p.gap - 0.05) / 0.3).clamp(0.0, 1.0);
+        p.gap += 0.1 * (gap.min(0.3) - p.gap);
+        let turn = p.swivel.as_mut().map_or(0.0, |s| s.next(hand, coming_over.clamp(0.0, 1.0).max(opening), &mut self.arm, now));
         if !p.moved {
-            if dist(p.start, here) < CURSOR_START && turn == 0.0 { return }
+            p.turned += turn;
+            if dist(p.start, here) < CURSOR_START && p.turned.abs() < TURN_START { return }
             p.moved = true;
             p.steady.restart(hand, sway, now); // start from here, so the cursor doesn't jump
             events.push(Event::Grab);
@@ -1215,10 +1222,9 @@ impl Recognizer {
         }
         let before = p.steady.at();
         let after = p.steady.next(hand, sway, now);
-        // Turning takes the palm along sideways a little, there and back, which isn't meant.
-        let (dx, dy) = (if turning { 0.0 } else { after.0 - before.0 }, after.1 - before.1);
+        let (dx, dy) = (after.0 - before.0, after.1 - before.1);
         if dx.hypot(dy) > 1e-4 { events.push(Event::Move(dx, dy)) }
-        if turn != 0.0 { events.push(Event::Turn(turn)) }
+        if turn != 0.0 { events.push(Event::Turn(turn / self.fit.swivel.unwrap_or_default().full())) }
     }
 
     fn let_go(&mut self, events: &mut Vec<Event>) {

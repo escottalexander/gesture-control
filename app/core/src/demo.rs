@@ -152,7 +152,7 @@ pub fn basic(b: Basic, t: f32) -> Demo {
                 faint.push(arrow(from, to).remove(1));
             }
             Demo { hands: vec![hand(&spec, at, SIZE)], faint,
-                   caption: "While pinching, turn your hand to the right or left, as if around a pole standing up through it. The cursor goes that way, faster the further you turn. Turn back and it stops.".into() }
+                   caption: "While pinching, turn your hand to the right or left, as if around a pole standing up through it. The cursor goes that way by as much as you turn, and stays when you hold still. Turn back and it comes back.".into() }
         }
         Basic::Click(f) => {
             let touch = ramp(u, 0.35, 0.45) - ramp(u, 0.6, 0.7);

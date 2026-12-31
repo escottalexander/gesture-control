@@ -57,6 +57,10 @@ pub struct Trial { pub kind: &'static str, pub want: Vec<Gesture>, /** When the 
 /// A movement being put together.
 struct Script { p: Person, keys: Vec<Key>, t: f32, /** A shape held as it is, turns and all. */ still: Option<Spec>, /** Where the thumb goes, for the keys that follow. */ thumb: h3::Thumb, /** The head moves about, and a hand resting on it goes along. */ head: Option<Head>, /** The hand rests on the head, from the next key on. */ resting: bool, /** Depth is seen too, this well. */ eye: Option<Eye> }
 
+/// The tracker's state from one frame to the next.
+struct Seeing { before: Option<P>, sway: P, lost: i32, drift: P, hidden: i32 }
+impl Seeing { fn new(d: &mut Dice) -> Seeing { Seeing { before: None, sway: (d.between(0.0, 6.0), d.between(0.0, 6.0)), lost: 0, drift: (0.0, 0.0), hidden: 0 } } }
+
 /// How well the camera sees a hand turn around an upright pole, as measured on filmed hands and drawn ones.
 #[derive(Clone, Copy, Debug)]
 pub struct Eye {
@@ -116,10 +120,9 @@ impl Script {
 
     fn frames(&self, d: &mut Dice) -> Vec<Frame> {
         let ease = |f: f32| f * f * f * (10.0 - 15.0 * f + 6.0 * f * f); // how arms move: slow, fast, slow
-        let (mut out, mut t, mut lost, mut drift) = (vec![], 0.0f32, 0, (0.0f32, 0.0f32));
-        let mut before: Option<P> = None;
-        let sway = (d.between(0.0, 6.0), d.between(0.0, 6.0));
-        let mut hidden = 0;
+        let (mut out, mut t) = (vec![], 0.0f32);
+        let mut seeing = Seeing::new(d);
+        let sway = seeing.sway;
         while t < self.t {
             let i = self.keys.iter().position(|k| k.t > t).unwrap_or(self.keys.len() - 1).max(1);
             let (a, b) = (&self.keys[i - 1], &self.keys[i]);
@@ -131,42 +134,46 @@ impl Script {
             // Nobody holds perfectly still.
             let at = (mix(a.at.0, b.at.0) + 0.004 * (1.7 * t + sway.0).sin(), mix(a.at.1, b.at.1) + 0.004 * (2.3 * t + sway.1).sin());
             let at = match self.head { Some(h) => { let (off, lean) = h.at(t); self.along(at, off, lean, mix(a.on, b.on)) } None => at };
-            let speed = before.map_or(0.0, |q: P| (at.0 - q.0).hypot(at.1 - q.1) * 30.0 / size);
-            before = Some(at);
-            let side = self.p.side();
-            let mut pose = h3::pose(&spec);
-            if let Some(eye) = self.eye {
-                // A hand off to one side is seen from its other side, as if it were turned.
-                let view = side * ((at.0 - ASPECT / 2.0) / 1.27).atan().to_degrees();
-                let (sin, cos) = (view + eye.error(spec.turn[1].1, spec.turn[2].1, (at.0 / size, at.1 / size))).to_radians().sin_cos();
-                for q in &mut pose { *q = [q[0] * cos + q[2] * sin, q[1], q[2] * cos - q[0] * sin] }
-            }
-            let (pts, depth) = h3::project(&pose);
-            if let Some(h) = self.head { if hidden > 0 { hidden -= 1 } else if a.on > 0.5 && d.chance(h.hides) { hidden = d.between(5.0, 120.0) as i32 } }
-            // The tracker's own wander, which lasts a few frames, and each point's jitter, worse when blurred.
-            drift = (0.8 * drift.0 + 0.006 * d.bell(), 0.8 * drift.1 + 0.006 * d.bell());
-            let rough = 0.008 + 0.0028 * speed.min(12.0);
-            let centre = (self.p.head.0, self.p.head.1);
-            let over_face = (at.0 - centre.0).abs() < 0.45 * self.p.face && (at.1 - centre.1).abs() < 0.65 * self.p.face;
-            // Skin over skin, and blur, lose the hand for a few frames.
-            if lost > 0 { lost -= 1 } else if d.chance(if over_face { 0.05 } else { 0.0 } + 0.004 * (speed - 6.0).clamp(0.0, 6.0)) { lost = 1 + (d.between(0.0, 4.0)) as i32 }
-            let blur = if speed > 5.0 { d.between(0.0, 0.10) } else { 0.0 }; // fast fingers look shorter
-            let mut raw = vec![];
-            for k in 0..21 {
-                let near = 1.0 / (1.0 - 0.12 * depth[k]);
-                let shorten = if [7, 8, 11, 12, 15, 16, 19, 20].contains(&k) { 1.0 - blur } else { 1.0 };
-                let x = at.0 + side * (pts[k].0 * near * shorten + drift.0 + rough * d.bell()) * size;
-                let y = at.1 + (pts[k].1 * near * shorten + drift.1 + rough * d.bell()) * size;
-                raw.extend([1.0 - x / ASPECT, y]);
-            }
-            let behind: Vec<f32> = if self.eye.is_some() { (0..21).map(|k| ((depth[0] - depth[k]) + 2.0 * rough * d.bell()) * size / ASPECT).collect() } else { vec![] };
-            let visible = (0..21).filter(|k| (-0.02..1.02).contains(&raw[2 * k]) && (-0.02..1.05).contains(&raw[2 * k + 1])).count();
-            let hands = if visible >= 13 && lost == 0 && a.seen { vec![(raw, false)] } else { vec![] };
-            let depth = if behind.is_empty() || hands.is_empty() { vec![] } else { vec![behind] };
-            out.push(Frame { t: t as f64, aspect: ASPECT, hands, depth, face: if hidden > 0 { None } else { Some(self.face(t, sway)) } });
+            out.push(self.see(&mut seeing, t, at, &spec, size, a.on > 0.5, a.seen, d));
             t += 1.0 / 30.0 * d.between(0.92, 1.08);
         }
         out
+    }
+    /// What the camera makes of the hand at a moment.
+    fn see(&self, seeing: &mut Seeing, t: f32, at: P, spec: &Spec, size: f32, on: bool, shown: bool, d: &mut Dice) -> Frame {
+        let speed = seeing.before.map_or(0.0, |q: P| (at.0 - q.0).hypot(at.1 - q.1) * 30.0 / size);
+        seeing.before = Some(at);
+        let side = self.p.side();
+        let mut pose = h3::pose(spec);
+        if let Some(eye) = self.eye {
+            // A hand off to one side is seen from its other side, as if it were turned.
+            let view = side * ((at.0 - ASPECT / 2.0) / 1.27).atan().to_degrees();
+            let (sin, cos) = (view + eye.error(spec.turn[1].1, spec.turn[2].1, (at.0 / size, at.1 / size))).to_radians().sin_cos();
+            for q in &mut pose { *q = [q[0] * cos + q[2] * sin, q[1], q[2] * cos - q[0] * sin] }
+        }
+        let (pts, depth) = h3::project(&pose);
+        if let Some(h) = self.head { if seeing.hidden > 0 { seeing.hidden -= 1 } else if on && d.chance(h.hides) { seeing.hidden = d.between(5.0, 120.0) as i32 } }
+        // The tracker's own wander, which lasts a few frames, and each point's jitter, worse when blurred.
+        seeing.drift = (0.8 * seeing.drift.0 + 0.006 * d.bell(), 0.8 * seeing.drift.1 + 0.006 * d.bell());
+        let rough = 0.008 + 0.0028 * speed.min(12.0);
+        let centre = (self.p.head.0, self.p.head.1);
+        let over_face = (at.0 - centre.0).abs() < 0.45 * self.p.face && (at.1 - centre.1).abs() < 0.65 * self.p.face;
+        // Skin over skin, and blur, lose the hand for a few frames.
+        if seeing.lost > 0 { seeing.lost -= 1 } else if d.chance(if over_face { 0.05 } else { 0.0 } + 0.004 * (speed - 6.0).clamp(0.0, 6.0)) { seeing.lost = 1 + (d.between(0.0, 4.0)) as i32 }
+        let blur = if speed > 5.0 { d.between(0.0, 0.10) } else { 0.0 }; // fast fingers look shorter
+        let mut raw = vec![];
+        for k in 0..21 {
+            let near = 1.0 / (1.0 - 0.12 * depth[k]);
+            let shorten = if [7, 8, 11, 12, 15, 16, 19, 20].contains(&k) { 1.0 - blur } else { 1.0 };
+            let x = at.0 + side * (pts[k].0 * near * shorten + seeing.drift.0 + rough * d.bell()) * size;
+            let y = at.1 + (pts[k].1 * near * shorten + seeing.drift.1 + rough * d.bell()) * size;
+            raw.extend([1.0 - x / ASPECT, y]);
+        }
+        let behind: Vec<f32> = if self.eye.is_some() { (0..21).map(|k| ((depth[0] - depth[k]) + 2.0 * rough * d.bell()) * size / ASPECT).collect() } else { vec![] };
+        let visible = (0..21).filter(|k| (-0.02..1.02).contains(&raw[2 * k]) && (-0.02..1.05).contains(&raw[2 * k + 1])).count();
+        let hands = if visible >= 13 && seeing.lost == 0 && shown { vec![(raw, false)] } else { vec![] };
+        let depth = if behind.is_empty() || hands.is_empty() { vec![] } else { vec![behind] };
+        Frame { t: t as f64, aspect: ASPECT, hands, depth, face: if seeing.hidden > 0 { None } else { Some(self.face(t, seeing.sway)) } }
     }
     /// A point on the head, once the head has moved and leaned.
     fn along(&self, at: P, off: P, lean: f32, share: f32) -> P {
@@ -677,13 +684,18 @@ pub fn cursor(p: Person, w: Turner, kind: &str, d: &mut Dice) -> Held {
         let Some((v, _)) = f.hands.first_mut() else { continue };
         let Some(t) = touches.iter().map(|t| f.t as f32 - t).find(|t| (0.0..0.38).contains(t)) else { continue };
         let near = (t / 0.14).min((0.38 - t) / 0.16).clamp(0.0, 1.0);
-        for k in 0..2 {
-            let to = (v[2 * 4 + k] + v[2 * 8 + k]) / 2.0;
-            let knuckle = v[2 * 17 + k];
-            for (i, along) in [(18, 0.4), (19, 0.75), (20, 0.96)] { let q = &mut v[2 * i + k]; *q += near * (knuckle + along * (to - knuckle) - *q) }
-        }
+        bring_over(v, 17, near);
     }
     Held { frames, turns, from }
+}
+
+/// A finger, by its knuckle, comes over to where thumb and index meet, 0 to 1.
+fn bring_over(v: &mut [f32], knuckle: usize, near: f32) {
+    for k in 0..2 {
+        let to = (v[2 * 4 + k] + v[2 * 8 + k]) / 2.0;
+        let from = v[2 * knuckle + k];
+        for (i, along) in [(1, 0.4), (2, 0.75), (3, 0.96)] { let q = &mut v[2 * (knuckle + i) + k]; *q += near * (from + along * (to - from) - *q) }
+    }
 }
 
 /// Pinching, then turning as far as feels easy to one side and the other, as asked for when fitting.
@@ -697,4 +709,35 @@ pub fn both_ways(p: Person, w: Turner, d: &mut Dice) -> Vec<Frame> {
         s.key(after, at, size, ring.fingers, [-w.lean, -8.0, w.yaw + turn + d.between(-1.5, 1.5)]).hold(hold);
     }
     s.frames(d)
+}
+
+/// Someone holding the cursor who watches it, moment by moment. Places are in palm lengths and turns in degrees, to their right and down.
+pub struct Live { s: Script, w: Turner, seeing: Seeing, base: P, shake: [f32; 6], pub t: f32, pub at: P, pub turn: f32, pub open: bool, /** How far the little and the middle finger have come over to click, 0 to 1. */ pub touch: [f32; 2], /** This time, how much of a swing comes from the elbow. */ pub elbow: f32, /** What swinging has turned it so far. */ along: P, was: f32 }
+impl Live {
+    pub fn new(p: Person, w: Turner, d: &mut Dice) -> Live {
+        let mut s = Script::new(p);
+        s.eye = Some(Eye::any(w.yaw, -w.lean, d));
+        let base = (p.head.0 + p.side() * d.between(0.5, 1.1) * p.face, (p.head.1 + d.between(0.4, 1.1) * p.face).min(0.72));
+        Live { s, w, seeing: Seeing::new(d), base, shake: std::array::from_fn(|_| d.between(0.0, 6.28)), t: 0.0, at: (0.0, 0.0), turn: 0.0, open: false, touch: [0.0; 2], elbow: w.elbow, along: (0.0, 0.0), was: 0.0 }
+    }
+    /// The next movement comes from the elbow about as much as they usually do.
+    pub fn vary(&mut self, d: &mut Dice) { self.elbow = (self.w.elbow + d.between(-0.25, 0.25)).clamp(0.0, 1.0) }
+    /// What the camera sees next. A hand in the air is never quite still.
+    pub fn frame(&mut self, d: &mut Dice) -> Frame {
+        let (p, w, size) = (self.s.p, self.w, self.s.p.near_size());
+        let shake = |k: usize, slow: f32, fast: f32| slow * (2.6 * self.t + self.shake[k]).sin() + fast * (47.0 * self.t + self.shake[k + 3]).sin();
+        let far = (p.side() * self.at.0 / w.forearm).atan().to_degrees();
+        self.along = (self.along.0 + self.elbow * (far - self.was), self.along.1 + 0.7 * (1.0 - self.elbow) * (far - self.was));
+        self.was = far;
+        // Back in the middle it's as it was, however it got there.
+        if self.open { self.along = (self.w.elbow * far, 0.7 * (1.0 - self.w.elbow) * far) }
+        let (yaw, lean) = (w.yaw + p.side() * self.turn + self.along.0 + shake(0, 0.25, 0.12), w.lean + self.along.1);
+        let at = (self.base.0 + (self.at.0 + shake(1, 0.008, 0.002)) * size, self.base.1 + (self.at.1 + shake(2, 0.008, 0.002)) * size);
+        let ring = h3::pinch();
+        let spec = if self.open { Script::spec(FLAT, h3::THUMB_OUT, [-lean, -8.0, yaw]) } else { Script::spec(ring.fingers, ring.thumb, [-lean, -8.0, yaw]) };
+        let mut f = self.s.see(&mut self.seeing, self.t, at, &spec, size, false, true, d);
+        if let Some((v, _)) = f.hands.first_mut() { for (k, near) in [17, 9].into_iter().zip(self.touch) { bring_over(v, k, near) } }
+        self.t += 1.0 / 30.0 * d.between(0.92, 1.08);
+        f
+    }
 }

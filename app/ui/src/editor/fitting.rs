@@ -117,7 +117,7 @@ impl Editor {
             .child(line("Your gestures", format!("{}. Swipes three times each, the rest twice.", named(false))))
             .child(line("Not gestures", format!("{}. These teach it what to leave alone.", named(true))))
             .child(line("What is kept", "A few numbers, such as how far and how fast you swipe, in this app's settings on this computer. No pictures, and not the recorded movements either. You can redo or reset it any time under Tuning.".into()))
-            .when(steps.contains(&fit::REST) || steps.contains(&Ask::Turn), |d| d.child(line("Only one thing to add?", "Record just how far your hand turns to move the cursor on, or resting your chin on your hand if that sets something off. Each takes about 20 seconds, and everything you fitted before stays.".into())))
+            .when(steps.contains(&fit::REST) || steps.contains(&Ask::Turn), |d| d.child(line("Only one thing to add?", "Record just how far your hand turns comfortably to move the cursor, or resting your chin on your hand if that sets something off. Each takes about 20 seconds, and everything you fitted before stays.".into())))
             .child(line("How it goes", "It takes about two minutes. Beeps tell you when, so you can look at your hands. If one goes wrong, it says why and asks for that one again. While it runs, gestures do nothing.".into()))
             .child(div().flex().flex_wrap().items_center().gap_3()
                 .child(Button::new("fit-start").primary().label("Start").disabled(!ready || steps.is_empty()).on_click(cx.listener(|me, _, _, cx| me.engine.update(cx, |e, cx| e.start_fitting(cx)))))

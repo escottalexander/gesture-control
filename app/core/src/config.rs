@@ -335,7 +335,7 @@ pub struct Controls {
     pub steady_walk: bool,
     /// 0 follows every movement, 1 is the steadiest.
     pub steadiness: f32,
-    /// While holding the cursor, turning your hand left or right, around an upright pole, moves it on that way.
+    /// While holding the cursor, turning your hand left or right, around an upright pole, moves it too, by as much as you turn.
     pub turn_cursor: bool,
 }
 impl Default for Controls {
@@ -378,8 +378,8 @@ pub struct Motion {
     pub scroll_speed: f32,
     /// Screen points the cursor moves per palm length.
     pub cursor_speed: f32,
-    /// Screen points a second the cursor goes with your hand turned as far as is comfortable.
-    pub turn_speed: f32,
+    /// Screen points the cursor moves when you turn your hand as far as is comfortable.
+    pub turn_distance: f32,
 }
 impl Motion {
     /// Where the swipe distance slider is, compared with where it starts out. Fitted distances follow it.
@@ -392,7 +392,7 @@ impl Motion {
 }
 impl Default for Motion {
     fn default() -> Self {
-        Motion { swipe_distance: 1.1, swipe_window: 0.4, swipe_cooldown: 1.0, swipe_speed: 5.5, swipe_quick: 10.0, swipe_in_front: 0.6, swipe_lean: 30.0, scroll_speed: 1400.0, cursor_speed: 420.0, turn_speed: 1800.0 }
+        Motion { swipe_distance: 1.1, swipe_window: 0.4, swipe_cooldown: 1.0, swipe_speed: 5.5, swipe_quick: 10.0, swipe_in_front: 0.6, swipe_lean: 30.0, scroll_speed: 1400.0, cursor_speed: 420.0, turn_distance: 1600.0 }
     }
 }
 

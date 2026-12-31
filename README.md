@@ -65,7 +65,7 @@ choose an X11 (Xorg) session; on Windows, nothing needs allowing.
 **Tutorial** (under Setup) walks through each basic gesture: it shows how, then lets you try it on a practice screen that only your hands can move, and lets you change what each one does as you go.
 
 **Fit gestures to me** (under Tuning, and at the end of the tutorial) fits the limits to your hand, speed and style. You do each swipe three
-times and the other basic gestures twice, plus a few movements that shouldn't count, such as scratching your face or resting your chin on your hand. **Only rest your chin** and **Only turn your hand** (how far is comfortable, for moving the cursor on) add just that one to what you recorded before. If one goes wrong it says why
+times and the other basic gestures twice, plus a few movements that shouldn't count, such as scratching your face or resting your chin on your hand. **Only rest your chin** and **Only turn your hand** (how far is comfortable, for moving the cursor) add just that one to what you recorded before. If one goes wrong it says why
 and asks again. You see what would change and can try it before keeping it; it's never kept if it does worse on your own recording than the
 standard limits. Only the resulting numbers are stored, in the app's settings on your computer: no pictures and no recorded movements. Reset puts
 the standard limits back.
@@ -84,7 +84,7 @@ Turning your head away pauses them.
 | Swipe left or right, fingers up | Next or previous desktop (workspace on Linux) |
 | Swipe up or down with your hand level, palm to the floor | Mission Control and this app's windows on a Mac, Task view and the desktop on Windows, the overview and all apps on Linux (GNOME's shortcuts) |
 | Pinch and move | Moves the cursor (another shape can be chosen under Controls) |
-| Turn your hand to the right or left while pinching, as if around a pole standing up through it | The cursor keeps going that way, faster the further you turn, to reach another screen without moving your arm. Turn back and it stops. Small turns do nothing, and neither does tilting your hand like a dial. Works best with your palm roughly towards the camera: turned nearly edge-on, the pinch is hidden. **Turn to go further** in Controls switches it off; how fast is under Tuning |
+| Turn your hand to the right or left while pinching, as if around a pole standing up through it | The cursor goes that way by as much as you turn, added to moving your hand: a comfortable turn is about as wide as a screen, a slow, small one is for placing it. Hold still at any angle and it stays, turn back and it comes back. To go on further, let go, turn back and pinch again, like lifting a mouse. Tilting your hand like a dial does nothing. Works best with your palm roughly towards the camera: turned nearly edge-on, the pinch is hidden. **Turn to move further** in Controls switches it off; how far is **Turning distance** under Tuning |
 | Touch your pinky to the pinch while pinching | Click, without letting go. Twice for a double click. Can be changed to flicking a finger under Controls |
 | Touch your middle finger to the pinch while pinching | Right click |
 | Both hands pinching | Move together to drag, apart to zoom |

@@ -38,7 +38,7 @@ pub struct Fit {
     /// How near your little finger comes to the pinch to click, in hand sizes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub touch: Option<f32>,
-    /// How far you can comfortably turn your hand to move the cursor on. 0.7 and 0.8 kept how far it tilts, as `turn`.
+    /// How far you can comfortably turn your hand to move the cursor. 0.7 and 0.8 kept how far it tilts, as `turn`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub swivel: Option<TurnFit>,
     /// For telling hand shapes apart.
@@ -533,7 +533,7 @@ fn outcome(config: &Config, goes: &[Go]) -> Outcome {
     let touch = crate::recognizer::TOUCH;
     if let Some(v) = widest(Ask::Click) && 1.15 * v > touch { fit.touch = Some((1.15 * v).min(0.42)) }
 
-    // Full speed a little before as far as feels easy. The least of the goes, so it's always within reach.
+    // A little less than as far as feels easy. The least of the goes, so it's always within reach.
     let turns: Vec<TurnFit> = goes.iter().filter(|x| x.ask == Ask::Turn).filter_map(|x| farthest(x.clip.iter().filter_map(|s| s.scene.hand.as_ref()))).collect();
     if !turns.is_empty() {
         let far = |of: fn(&TurnFit) -> f32| (0.85 * turns.iter().map(of).fold(f32::MAX, f32::min)).clamp(20.0, 50.0).round();
@@ -586,8 +586,8 @@ pub fn describe(config: &Config, fit: &Fit) -> Vec<(String, String, String)> {
     add("Pinch: gap between fingertips".into(), n.pinch, l.pinch, 2, " hands");
     if let Some(t) = fit.swivel {
         let n = TurnFit::default();
-        add("Turning towards your body: full speed at".into(), n.inward, t.inward, 0, "\u{b0}");
-        add("Turning away from your body: full speed at".into(), n.outward, t.outward, 0, "\u{b0}");
+        add("Turning towards your body: comfortable up to".into(), n.inward, t.inward, 0, "\u{b0}");
+        add("Turning away from your body: comfortable up to".into(), n.outward, t.outward, 0, "\u{b0}");
     }
     if let Some(t) = fit.touch { add("Click: gap to your little finger".into(), crate::recognizer::TOUCH, t, 2, " hands") }
     add("Finger on chin: how near".into(), n.chin, l.chin, 2, " faces");
