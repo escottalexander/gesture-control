@@ -123,10 +123,10 @@ impl Place {
 fn plain(p: PathBuf) -> PathBuf {
     match p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) { Some(s) if s.as_bytes().get(1) == Some(&b':') => s.into(), _ => p }
 }
-/// Tries it, which answers for permissions, read-only disks and whatever else.
+/// Tries it, with a file since that's what an update writes. Answers for permissions, read-only disks and whatever else.
 fn can_write(folder: &Path) -> bool {
     let probe = folder.join(format!(".gesture-control-{}", std::process::id()));
-    std::fs::create_dir(&probe).is_ok() && std::fs::remove_dir(&probe).is_ok()
+    std::fs::File::create_new(&probe).is_ok() && std::fs::remove_file(&probe).is_ok()
 }
 #[cfg(unix)]
 fn may_write(path: &Path) -> bool {
