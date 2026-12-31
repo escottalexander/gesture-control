@@ -1,7 +1,7 @@
 # Gesture Control
 
 Hand and face gestures for any app: choose what each gesture does, everywhere or per app, from shortcuts, typing,
-opening apps and links, commands, clicks and dictation. Pictures from the camera are processed on your computer and never saved.
+opening apps and links, commands, clicks and dictation. Pictures from the camera are processed on your computer and never saved or sent anywhere.
 
 Runs on macOS 15 or later on Apple silicon, Windows 10 or 11 (x64), and Linux (x64 or arm64, in an X11 session).
 Intel Macs aren't supported: MediaPipe no longer ships its library for them.
@@ -18,6 +18,28 @@ Newer Homebrew only loads taps you have trusted, hence the first line.
 Windows and Linux builds are attached to each [release](https://github.com/escottalexander/gesture-control/releases):
 unzip or untar it and run `gesture-control`. MediaPipe and the models sit next to it.
 
+### Updates
+
+About once a day, and shortly after it opens, the app looks at this repository's list of releases on GitHub. When there's a newer
+version with a file for your system, a line at the top of the window says so, with what's new. **Update** downloads it, checks
+it, swaps it in and opens the app again; nothing is installed without that click. Your settings and recordings aren't touched, and
+gestures keep working until it closes. If you're dictating, dragging or recording a gesture, it waits.
+
+The check is an ordinary web request, so GitHub sees your internet address, as with any page you open. Nothing about you, your
+settings or your gestures is sent. Turn it off under **Settings → Updates**, where **Check for updates** asks right away.
+
+What an update has to pass before it replaces anything:
+
+- It comes over HTTPS from this repository's releases, is newer than what you have, and matches the size and SHA-256 checksum GitHub lists.
+- On a Mac, it's signed with the same developer's Apple certificate as the app you have, and unchanged since.
+- It's the version it says it is, and starts on your computer.
+
+The Windows and Linux files aren't signed. The checksum catches a damaged or swapped download, but it comes from GitHub too, so it
+wouldn't catch somebody who got into the repository and published a release there. The Mac app isn't notarized by Apple so far.
+
+A copy in a folder you can't change, or one you built yourself, says so and links to the download page instead. `brew upgrade` keeps working
+alongside: Homebrew looks at the version the app really has, and leaves it alone if that's the same or newer.
+
 ## Build
 
 The code is in `app/`. Each build downloads Rust 1.100.1, MediaPipe and the hand and face models the first time.
@@ -27,6 +49,8 @@ The code is in `app/`. Each build downloads Rust 1.100.1, MediaPipe and the hand
 | macOS | `app/bundle.sh` | `dist/Gesture Control.app` | [rustup](https://rustup.rs), Xcode's command line tools |
 | Windows | `app/package.sh` (in Git Bash) | `dist/Gesture-Control-<version>-windows-x64.zip` | rustup, Visual Studio Build Tools, Python |
 | Linux | `app/package.sh` | `dist/Gesture-Control-<version>-linux-<arch>.tar.gz` | rustup, clang, and the libraries listed in `.github/workflows/build.yml` |
+
+For trying out updates, `GESTURE_CONTROL_UPDATES=<port>` takes releases from a web server on this computer instead of GitHub.
 
 On a Mac, a Developer ID certificate turns on the hardened runtime, and `NOTARY_PROFILE=<profile> ./bundle.sh` also
 notarizes the app so it opens on other Macs without a warning (see the comment in `bundle.sh`). Every push to `main` builds
@@ -107,7 +131,7 @@ are out, doesn't scroll, click or count either; only one finger right on your ch
 Claude and other agents can do everything the settings window does through an MCP server built into the app: see and change
 what every gesture does, change any setting, record new gestures (the person does them in front of the camera), trim or redo
 tries, test and keep them, fit the limits to the person, watch what gets recognized, and save and analyze samples. Add it to Claude Code with the command
-shown in **Settings → Agents**. It's made for setting up apps: `find_app` gives an app's id (a bundle id on a Mac, the
+shown in **Settings → Agents**. (Installing an update is the exception: that takes a person's click.) It's made for setting up apps: `find_app` gives an app's id (a bundle id on a Mac, the
 program's name on Windows, the window class on Linux), `list_app_shortcuts` reads
 every command in its menus, `suggest_setup` proposes gestures from them, `apply_starter` puts a ready-made set on it, and
 `try_action` presses a shortcut in the app once to check it. The `set_up_app` prompt walks an agent through all of it.

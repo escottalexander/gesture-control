@@ -2,6 +2,7 @@
 use crate::engine::{CameraState, Changed, Engine, Mode, config_path};
 use crate::hud::{demonstration, drawing, replay, seeing, state_color};
 use crate::style::{INK, group, page_head};
+use crate::update;
 use gesture_core::demo;
 use gesture_core::config::{Action, ClickFinger, Combo, Controls, Modifier, Tweak, Config, Gesture, Gestures, Motion, ScrollWith, Timing, DictateWith, Starter, STARTERS, new_app};
 use gesture_core::controller::{State, capital, describe};
@@ -16,6 +17,7 @@ use gpui_component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use gpui_component::switch::Switch;
+use gpui_component::text::TextView;
 use gpui_component::{ActiveTheme, Disableable, Root, Sizable};
 use std::time::{Duration, Instant};
 
@@ -838,7 +840,20 @@ impl Editor {
         let toggle = |id: &'static str, on: bool, change: fn(&mut Config, bool), cx: &mut Context<Self>|
             Switch::new(id).checked(on).disabled(locked).on_click(cx.listener(move |me, on: &bool, _, cx| { let on = *on; me.engine.update(cx, |e, cx| e.edit(cx, |c| change(c, on))) }));
         div().flex().flex_col().gap_6()
-            .child(page_head("Settings", "How Gesture Control shows itself, dictates and listens.", muted))
+            .child(page_head("Settings", "How Gesture Control shows itself, dictates, listens and updates.", muted))
+            .child({
+                let updater = cx.global::<update::Shared>().0.clone();
+                let u = updater.read(cx);
+                let (line, busy) = (u.line(), u.working() || matches!(u.state, update::State::Checking));
+                group("Updates", None, vec![
+                    div().flex().items_center().gap_4().px_4().py_3()
+                        .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5().child(format!("Version {}", update::current())).child(div().text_sm().text_color(muted).child(line)))
+                        .child(Button::new("check-updates").small().outline().label("Check for updates").disabled(busy)
+                            .on_click(move |_, _, cx| updater.update(cx, |u, cx| u.check(true, cx)))).into_any_element(),
+                    row("Check automatically", "About once a day, this looks at the list of releases on GitHub. Like opening any web page, that shows GitHub your internet address; nothing else about you is sent.")
+                        .child(toggle("auto-updates", config.check_updates, |c, on| c.check_updates = on, cx)).into_any_element(),
+                ], border, muted)
+            })
             .child(group("On screen", None, vec![
                 row("Show the floating panel", "The panel in the top corner of the screen. Hidden, it still appears while you show every gesture (both palms, at first).")
                     .child(toggle("panel", config.show_panel, |c, on| c.show_panel = on, cx)).into_any_element(),
@@ -1170,6 +1185,51 @@ fn action_menu(menu: PopupMenu, me: WeakEntity<Editor>, slot: Slot, inherit: Opt
     match inherit { Some(label) => menu.item(set(label, None)), None => menu }
 }
 
+impl Editor {
+    /// The strip at the top when there's a new version, while it installs, and once it's in.
+    fn update_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use update::State;
+        let updater = cx.global::<update::Shared>().0.clone();
+        let t = cx.theme();
+        let (muted, tint) = (t.muted_foreground, t.primary.opacity(0.12));
+        let button = |id: &'static str, label: &'static str, act: fn(&mut update::Updater, &mut Context<update::Updater>)| {
+            let updater = updater.clone();
+            Button::new(id).small().label(label).on_click(move |_, _, cx| updater.update(cx, |u, cx| { act(u, cx); cx.notify() }))
+        };
+        let strip = |text: String| div().flex().items_center().gap_2().child(div().flex_1().min_w_0().text_sm().child(text));
+        let page = || Button::new("update-page").small().outline().label("Open the download page").on_click(|_, _, cx| cx.open_url(gesture_platform::update::PAGE));
+        let u = updater.read(cx);
+        let hide = || button("update-later", "Later", |u, _| u.later = true).ghost();
+        let mut notes = None;
+        let line = if let Some(news) = &u.news {
+            strip(news.clone()).child(button("update-news", "OK", |u, _| u.news = None).outline())
+        } else {
+            let offer = u.offer.as_ref().filter(|_| !u.later || u.working())?;
+            let v = offer.version;
+            if u.notes_open { notes = Some(offer.notes.clone()) }
+            let more = button("update-notes", if u.notes_open { "Hide changes" } else { "What's new" }, |u, _| u.notes_open = !u.notes_open).ghost();
+            match &u.state {
+                State::Downloading(p) => strip(format!("Downloading {v}: {:.0}%. Gestures keep working.", p * 100.0)),
+                State::Proving => strip(format!("Checking that {v} is genuine and runs here...")),
+                State::Waiting(what) => strip(format!("Version {v} is ready. It installs once {what}.")),
+                State::Installing => strip(format!("Installing {v}. Gesture Control closes and opens again by itself.")),
+                State::Failed(e) => strip(e.clone()).child(button("update-again", "Try again", |u, cx| u.start(cx)).outline()).child(page()).child(hide()),
+                _ => match u.stuck {
+                    Some(why) => strip(format!("Gesture Control {v} is out. {}", why.text())).child(more).child(page()).child(hide()),
+                    None => strip(format!("Gesture Control {v} is out. You have {}.", update::current())).child(more)
+                        .child(hide()).child(button("update-now", "Update", |u, cx| u.start(cx)).primary()),
+                },
+            }.when(u.can_stop(), |d| d.child(button("update-stop", "Stop", |u, cx| u.stop(cx)).outline()))
+        };
+        Some(div().flex().flex_col().gap_2().px_4().py_2().bg(tint).child(line)
+            .children(notes.map(|n| div().id("update-notes-text").max_h(px(240.0)).overflow_y_scroll().flex().flex_col().gap_3().pb_1().text_sm()
+                .children(n.into_iter().map(|(v, text)| div().flex().flex_col().gap_1().max_w(px(720.0))
+                    .child(div().text_color(muted).child(format!("Version {v}")))
+                    .child(TextView::markdown(ElementId::Name(format!("notes-{v}").into()), text))))))
+            .into_any_element())
+    }
+}
+
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The room the page has between the two side panels, for the tutorial to fill.
@@ -1177,6 +1237,7 @@ impl Render for Editor {
         let room = (f32::from(view.width) - 204.0 - 264.0 - 64.0, f32::from(view.height));
         let body = if self.engine.read(cx).welcome { self.welcome(cx) } else { match self.tab { Tab::Gestures => self.gesture_list(cx), Tab::Create => self.create(cx), Tab::Controls => self.controls(cx), Tab::Tuning => self.tuning(cx), Tab::Tutorial => self.tutorial(room, cx), Tab::Settings => self.settings(cx) } };
         let widest = if self.tab == Tab::Tutorial { 1600.0 } else { 820.0 };
+        let update = self.update_strip(cx);
         let engine = self.engine.read(cx);
         let (bad, unsaved, headless) = (engine.config_error.clone(), engine.save_error.clone(), engine.ctl.config.head_cursor_gone);
         let t = cx.theme();
@@ -1189,6 +1250,7 @@ impl Render for Editor {
             .when(headless, |d| d.child(div().flex().items_center().gap_3().px_4().py_2().bg(primary.opacity(0.12))
                 .child(div().flex_1().min_w_0().text_sm().child("The cursor no longer follows your head. Instead, tilt your hand to one side like a dial while you pinch: the cursor keeps going that way until your hand is level again."))
                 .child(Button::new("head-gone").small().outline().label("Got it").on_click(cx.listener(|me, _, _, cx| me.engine.update(cx, |e, cx| e.edit(cx, |c| c.head_cursor_gone = false)))))))
+            .children(update)
             .children(unsaved.map(|e| div().px_4().py_2().text_sm().bg(danger.opacity(0.15)).child(e)))
             .child(div().flex().flex_1().min_h_0()
                 .child(self.sidebar(cx))

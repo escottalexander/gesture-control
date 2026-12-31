@@ -80,6 +80,12 @@ pub fn request_access(answer: impl Fn(bool) + Send + 'static) {
     unsafe { let _: () = msg_send![class!(AVCaptureDevice), requestAccessForMediaType: &*video(), completionHandler: &*block]; }
 }
 
+/// Whether access has been given, without asking for it.
+pub fn allowed() -> bool {
+    let status: isize = unsafe { msg_send![class!(AVCaptureDevice), authorizationStatusForMediaType: &*video()] };
+    status == 3
+}
+
 pub struct Session { session: Retained<AnyObject>, _receiver: Retained<FrameReceiver>, _queue: Retained<AnyObject> }
 
 impl Session {

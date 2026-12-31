@@ -298,7 +298,7 @@ fn tools() -> Vec<Value> {
         "description": "An action, such as \"keys cmd+k\" (see list_actions); several steps as a list or joined with \";\". null clears it, so the shared setting applies."});
     let try_n = json!({"type": "integer", "minimum": 1, "maximum": 3, "description": "Which try, from 1."});
     vec![
-        tool("get_status", "What Gesture Control is doing right now: camera, whether gestures are on, the app in front, any recording in progress, and problems.", json!({}), &[]),
+        tool("get_status", "What Gesture Control is doing right now: camera, whether gestures are on, the app in front, any recording in progress, problems, and whether a newer version is out (only the person can install it, with Update in the window).", json!({}), &[]),
         tool("list_gestures", "Every gesture, built in and recorded, with how to do it and what it does, plus combos. With app, also that app's own settings and what each does there.", json!({"app": app}), &[]),
         tool("list_actions", "The kinds of action a gesture can do and how to write them, the system's ready-made shortcuts and text-editing ones, and every key name.", json!({}), &[]),
         tool("set_action", "Sets what a gesture does, in all apps or one app, and optionally only while the other hand holds the modifier pose (a fist by default).",
@@ -446,11 +446,14 @@ fn call(name: &str, args: &Value, jobs: &Jobs) -> Answer {
         return Err("Agents are turned off in Gesture Control's Settings, under Agents.".into());
     }
     match name {
-        "get_status" => on_main(jobs, |e, _| {
+        "get_status" => on_main(jobs, |e, cx| {
+            let updater = cx.global::<crate::update::Shared>().0.read(cx);
             let view = e.view();
             let mode = match &e.mode { Mode::Normal => "normal".to_string(), Mode::TryOut(b) => format!("trying out {b}'s gestures"), Mode::Create(r) => format!("recording a gesture: {}", r.prompt()),
                 Mode::Fit(f) => format!("fitting gestures to the person: {}", f.ask().map_or("done".into(), |a| a.title())) };
-            json!({"camera": camera(e), "gestures_on": e.ctl.rec.awake, "paused_looking_away": e.ctl.rec.paused, "mode": mode,
+            json!({"version": crate::update::current().to_string(), "newer_version": updater.offer.as_ref().map(|o| o.version.to_string()),
+                   "can_press_keys": actions::can_press_keys(), "camera_allowed": gesture_platform::camera::allowed(),
+                   "camera": camera(e), "gestures_on": e.ctl.rec.awake, "paused_looking_away": e.ctl.rec.paused, "mode": mode,
                    "front_app": actions::front_app().map(|a| json!({"name": a.name, "bundle_id": a.bundle_id})),
                    "panel": view.map(|v| json!({"title": v.title, "message": v.message})),
                    "modifier_held": e.ctl.rec.modified, "dictating": e.ctl.is_recording(),

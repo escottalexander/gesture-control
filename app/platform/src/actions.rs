@@ -46,7 +46,7 @@ pub fn perform_now(effect: Effect) -> Result<Option<Effect>, String> {
 // ---- slower things (worker thread) ----
 fn press(combo: &str, steps: &[bool]) -> Result<(), String> { sys::system::press(combo, steps) }
 
-fn run(mut command: Command, seconds: u64) -> Result<(Option<i32>, String, String), String> {
+pub(crate) fn run(mut command: Command, seconds: u64) -> Result<(Option<i32>, String, String), String> {
     let program = command.get_program().to_string_lossy().into_owned();
     let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn().map_err(|e| format!("Couldn't run {program}: {e}"))?;

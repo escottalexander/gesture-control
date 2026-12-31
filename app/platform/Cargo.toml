@@ -7,6 +7,7 @@ edition = "2024"
 gesture-core = { path = "../core" }
 libloading = "0.9"
 serde_json = "1"
+sha2 = "0.11"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
@@ -24,3 +25,8 @@ enigo = "0.5"
 nokhwa = { version = "0.10", default-features = false, features = ["input-native"] }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 x11rb = "0.13"
+
+# Stands in for the app in its own tests, so it needs a main of its own.
+[[test]]
+name = "updating"
+harness = false

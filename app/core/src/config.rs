@@ -421,6 +421,8 @@ pub struct Config {
     pub show_face: bool,
     /// Agents such as Claude can change settings and record gestures through the MCP server.
     pub agents: bool,
+    /// Ask GitHub about once a day whether there's a newer version. Installing it always takes a click.
+    pub check_updates: bool,
     pub click_finger: ClickFinger,
     pub controls: Controls,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -526,6 +528,7 @@ impl Default for Config {
             coach: false,
             show_face: false,
             agents: true,
+            check_updates: true,
             click_finger: ClickFinger::Touch,
             controls: Controls::default(),
             tweaks: BTreeMap::new(),

@@ -15,6 +15,8 @@ pub(crate) struct Frame { pub rgb: Vec<u8>, pub width: usize, pub height: usize,
 pub fn names() -> Vec<String> { sys::capture::names() }
 /// Asks for camera access if the system needs that. `answer` may be called on any thread.
 pub fn request_access(answer: impl Fn(bool) + Send + 'static) { sys::capture::request_access(answer) }
+/// Whether access has been given, without asking for it.
+pub fn allowed() -> bool { sys::capture::allowed() }
 
 pub struct Update { pub scene: Scene, pub at: Instant }
 

@@ -15,6 +15,7 @@ pub fn names() -> Vec<String> {
 /// Neither system asks apps for the camera the way macOS does: Windows has a switch in its
 /// privacy settings, and opening the camera fails if it's off.
 pub fn request_access(answer: impl Fn(bool) + Send + 'static) { answer(true) }
+pub fn allowed() -> bool { true }
 
 /// Stops the camera when dropped.
 pub struct Session { stop: Arc<AtomicBool> }

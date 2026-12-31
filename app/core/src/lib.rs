@@ -12,3 +12,4 @@ pub mod practice;
 pub mod recognizer;
 pub mod replay;
 pub mod tutorial;
+pub mod update;

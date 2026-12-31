@@ -158,6 +158,9 @@ impl Controller {
     }
 
     pub fn is_recording(&self) -> bool { self.recording }
+    /// Dictating, or waiting for what was dictated.
+    pub fn is_dictating(&self) -> bool { self.recording || self.transcribing }
+    pub fn is_dragging(&self) -> bool { self.dragging }
 
     pub fn on_event(&mut self, event: Event, now: f64) -> Vec<Effect> {
         if !matches!(event, Event::Scroll(_)) { self.last_scroll = None }

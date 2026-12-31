@@ -15,6 +15,7 @@ pub mod actions;
 pub mod apps;
 pub mod camera;
 mod mediapipe;
+pub mod update;
 
 #[cfg(target_os = "macos")]
 #[path = "mac/mod.rs"]
