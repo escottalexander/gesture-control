@@ -6,7 +6,8 @@ use crate::controller::{Sound, State, View, capital};
 use crate::custom::Snap;
 use crate::demo::{self, Basic, Demo};
 use crate::poses::{Hand, Limits, Pose, Scene, dist};
-use crate::recognizer::{Event, Recognizer, Stroke, TurnFit, pinky_gap, tilted};
+use crate::recognizer::{Event, Recognizer, Stroke, pinky_gap};
+use crate::turning::{TurnFit, farthest};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -37,9 +38,9 @@ pub struct Fit {
     /// How near your little finger comes to the pinch to click, in hand sizes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub touch: Option<f32>,
-    /// How far you can comfortably tilt your hand to move the cursor on.
+    /// How far you can comfortably turn your hand to move the cursor on. 0.7 and 0.8 kept how far it tilts, as `turn`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub turn: Option<TurnFit>,
+    pub swivel: Option<TurnFit>,
     /// For telling hand shapes apart.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shapes: Option<Limits>,
@@ -63,7 +64,7 @@ const RESTING: (f32, f32, f32) = (crate::recognizer::ON_FACE, 0.5, 0.66);
 
 /// One thing to do.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Ask { Swipe(Gesture), Everyday(usize), Pinch, /** Pinching and tilting to both sides. */ Tilt, Click, Held(Gesture) }
+pub enum Ask { Swipe(Gesture), Everyday(usize), Pinch, /** Pinching and turning to both sides. */ Turn, Click, Held(Gesture) }
 
 const SWIPES: [Gesture; 4] = [Gesture::SwipeLeft, Gesture::SwipeRight, Gesture::SwipeUp, Gesture::SwipeDown];
 const HELD: [Gesture; 4] = [Gesture::Chin, Gesture::ThumbsUp, Gesture::ThumbsDown, Gesture::ThumbLeft];
@@ -78,7 +79,7 @@ pub fn steps(config: &Config) -> Vec<Ask> {
     if !v.is_empty() || config.controls.scroll_with != ScrollWith::Off || config.controls.cursor.is_none() { v.push(REST) }
     if config.controls.cursor.is_none() {
         v.push(Ask::Pinch);
-        if config.controls.turn_cursor { v.push(Ask::Tilt) }
+        if config.controls.turn_cursor { v.push(Ask::Turn) }
         if config.click_finger == crate::config::ClickFinger::Touch { v.push(Ask::Click) }
     }
     v.extend(HELD.into_iter().filter(on).map(Ask::Held));
@@ -91,7 +92,7 @@ impl Ask {
             Ask::Swipe(g) | Ask::Held(g) => capital(&g.name()),
             Ask::Everyday(i) => EVERYDAY[i].0.into(),
             Ask::Pinch => "Pinch".into(),
-            Ask::Tilt => "Tilt your hand".into(),
+            Ask::Turn => "Turn your hand".into(),
             Ask::Click => "Click".into(),
         }
     }
@@ -101,7 +102,7 @@ impl Ask {
             Ask::Swipe(_) => "Hold your hand level, palm to the floor, and swipe the way that feels natural to you. Do one at each high beep.",
             Ask::Everyday(i) => EVERYDAY[i].1,
             Ask::Pinch => "Pinch thumb and index finger together and keep them there until the next beep.",
-            Ask::Tilt => "Pinch and hold your hand the way you usually do. Then tilt it to one side like a dial, as far as feels easy, and back, and the same to the other side. Keep pinching.",
+            Ask::Turn => "Pinch and hold your hand the way you usually do. Then turn it to the right around an upright pole, like a swivel chair, as far as feels easy, and back, and the same to the left. Keep pinching.",
             Ask::Click => "Pinch, then touch your little finger to the pinch and take it away again.",
             Ask::Held(Gesture::Chin) => "Put one finger on your chin and keep it there until the next beep.",
             Ask::Held(_) => "Hold it, as you would to use it, until the next beep.",
@@ -111,13 +112,13 @@ impl Ask {
     pub fn tries(self) -> usize { match self { Ask::Swipe(_) => 3, REST => 2, Ask::Everyday(_) => 1, _ => 2 } }
     pub fn is_gesture(self) -> bool { !matches!(self, Ask::Everyday(_)) }
     /// The longest one go lasts, in seconds. Swipes end sooner, once seen.
-    fn seconds(self) -> f64 { match self { Ask::Swipe(_) => 3.0, Ask::Everyday(_) | Ask::Tilt => 5.0, Ask::Click => 2.5, _ => 1.4 } }
+    fn seconds(self) -> f64 { match self { Ask::Swipe(_) => 3.0, Ask::Everyday(_) | Ask::Turn => 5.0, Ask::Click => 2.5, _ => 1.4 } }
     pub fn demo(self, config: &Config, t: f32) -> Option<Demo> {
         let mut d = match self {
             Ask::Swipe(g) | Ask::Held(g) => demo::gesture(g, None, t),
             Ask::Everyday(_) => return None,
             Ask::Pinch => demo::basic(Basic::Cursor, t),
-            Ask::Tilt => demo::basic(Basic::Tilt, t),
+            Ask::Turn => demo::basic(Basic::Turn, t),
             Ask::Click => demo::basic(Basic::Click(config.click_finger), t),
         };
         d.caption = self.how().into();
@@ -155,8 +156,8 @@ pub struct Fitting {
     probe: Option<Recognizer>,
 }
 
-/// A tilt to each side has to be at least this large, in degrees, to learn from.
-const TILT_LEAST: f32 = 11.0;
+/// A turn to each side has to be at least this large, in degrees, to learn from.
+const TURN_LEAST: f32 = 15.0;
 /// After this many bad goes in a row, it moves on rather than ask for ever.
 const GIVE_UP: u32 = 4;
 /// Countdown before the first go at something, and between goes.
@@ -286,10 +287,10 @@ impl Fitting {
                 Ok(Stroke::default())
             }
             Ask::Everyday(_) => if share < 0.15 { Err("Your hand never came into view. Do it where the camera can see you".into()) } else { Ok(Stroke::default()) },
-            Ask::Tilt => {
+            Ask::Turn => {
                 if share < 0.5 { return Err("I couldn't see your hand for most of that. Keep it inside the picture".into()) }
-                let Some(t) = tilted(seen.iter().copied()) else { return Err("Your thumb and index finger came apart. Keep pinching while you tilt".into()) };
-                if t.inward < TILT_LEAST || t.outward < TILT_LEAST { return Err("I need to see it tilt both ways. Hold it level for a moment, then tilt left and right like a dial".into()) }
+                let Some(t) = farthest(seen.iter().copied()) else { return Err("Your thumb and index finger came apart. Keep pinching while you turn".into()) };
+                if t.inward < TURN_LEAST || t.outward < TURN_LEAST { return Err("I need to see it turn both ways. Hold it still for a moment, then turn it left and right around an upright pole".into()) }
                 Ok(Stroke::default())
             }
             Ask::Pinch | Ask::Click | Ask::Held(_) => {
@@ -533,10 +534,10 @@ fn outcome(config: &Config, goes: &[Go]) -> Outcome {
     if let Some(v) = widest(Ask::Click) && 1.15 * v > touch { fit.touch = Some((1.15 * v).min(0.42)) }
 
     // Full speed a little before as far as feels easy. The least of the goes, so it's always within reach.
-    let turns: Vec<TurnFit> = goes.iter().filter(|x| x.ask == Ask::Tilt).filter_map(|x| tilted(x.clip.iter().filter_map(|s| s.scene.hand.as_ref()))).collect();
+    let turns: Vec<TurnFit> = goes.iter().filter(|x| x.ask == Ask::Turn).filter_map(|x| farthest(x.clip.iter().filter_map(|s| s.scene.hand.as_ref()))).collect();
     if !turns.is_empty() {
-        let far = |of: fn(&TurnFit) -> f32| (0.85 * turns.iter().map(of).fold(f32::MAX, f32::min)).clamp(13.0, 40.0).round();
-        fit.turn = Some(TurnFit { inward: far(|t| t.inward), outward: far(|t| t.outward) });
+        let far = |of: fn(&TurnFit) -> f32| (0.85 * turns.iter().map(of).fold(f32::MAX, f32::min)).clamp(20.0, 50.0).round();
+        fit.swivel = Some(TurnFit { inward: far(|t| t.inward), outward: far(|t| t.outward) });
     }
 
     // Anything not recorded this time stays as it was.
@@ -546,7 +547,7 @@ fn outcome(config: &Config, goes: &[Go]) -> Outcome {
     if !did(Ask::Swipe(Gesture::SwipeLeft)) && !did(Ask::Swipe(Gesture::SwipeRight)) { fit.in_front = was.in_front }
     if !did(Ask::Click) { fit.touch = was.touch }
     if !did(REST) { fit.resting = was.resting }
-    if !did(Ask::Tilt) { fit.turn = was.turn }
+    if !did(Ask::Turn) { fit.swivel = was.swivel }
     if let Some(old) = was.shapes {
         let mut l = fit.shapes.unwrap_or(normal);
         if !did(Ask::Pinch) { l.pinch = old.pinch }
@@ -583,10 +584,10 @@ pub fn describe(config: &Config, fit: &Fit) -> Vec<(String, String, String)> {
     if let Some(x) = fit.resting { add("Hand resting on your face, at most this large beside it".into(), 100.0 * RESTING.0, 100.0 * x, 0, "%") }
     let (n, l) = (Limits::default(), fit.shapes.unwrap_or_default());
     add("Pinch: gap between fingertips".into(), n.pinch, l.pinch, 2, " hands");
-    if let Some(t) = fit.turn {
+    if let Some(t) = fit.swivel {
         let n = TurnFit::default();
-        add("Tilting to your thumb's side: full speed at".into(), n.inward, t.inward, 0, "\u{b0}");
-        add("Tilting to your little finger's side: full speed at".into(), n.outward, t.outward, 0, "\u{b0}");
+        add("Turning towards your body: full speed at".into(), n.inward, t.inward, 0, "\u{b0}");
+        add("Turning away from your body: full speed at".into(), n.outward, t.outward, 0, "\u{b0}");
     }
     if let Some(t) = fit.touch { add("Click: gap to your little finger".into(), crate::recognizer::TOUCH, t, 2, " hands") }
     add("Finger on chin: how near".into(), n.chin, l.chin, 2, " faces");

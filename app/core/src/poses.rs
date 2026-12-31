@@ -26,6 +26,8 @@ impl Pose {
 }
 
 pub type Point = (f32, f32);
+/// A point of a hand as the tracker gives it: across, down, and how far behind the wrist.
+pub type Landmark = (f32, f32, f32);
 const WRIST: usize = 0;
 const THUMB_IP: usize = 3;
 const THUMB_TIP: usize = 4;
@@ -48,6 +50,8 @@ pub const BONES: [(usize, usize); 21] = [
 #[derive(Clone, Debug)]
 pub struct Hand {
     pub pts: [Point; 21],
+    /// How far behind the wrist each point is, in the same units, as the tracker guesses it. All 0 if it isn't known.
+    pub depth: [f32; 21],
     pub scale: f32,
     pub pose: Pose,
     pub aspect: f32,
@@ -69,16 +73,16 @@ impl Default for Limits { fn default() -> Self { Limits { pinch: 0.27, chin: 0.2
 pub fn dist(a: Point, b: Point) -> f32 { (a.0 - b.0).hypot(a.1 - b.1) }
 
 impl Hand {
-    /// `landmarks` are normalized 0..1 and come from an unmirrored camera image.
+    /// `landmarks` are normalized 0..1 (depth by the width) and come from an unmirrored camera image.
     /// `before` is this hand's pose a moment ago, so a pose holds on a little more loosely once showing.
-    pub fn new(landmarks: &[Point; 21], aspect: f32, before: Pose) -> Hand { Hand::with(landmarks, aspect, before, &Limits::default()) }
-    pub fn with(landmarks: &[Point; 21], aspect: f32, before: Pose, limits: &Limits) -> Hand {
-        let pts = landmarks.map(|(x, y)| ((1.0 - x) * aspect, y));
+    pub fn new(landmarks: &[Landmark; 21], aspect: f32, before: Pose) -> Hand { Hand::with(landmarks, aspect, before, &Limits::default()) }
+    pub fn with(landmarks: &[Landmark; 21], aspect: f32, before: Pose, limits: &Limits) -> Hand {
+        let pts = landmarks.map(|(x, y, _)| ((1.0 - x) * aspect, y));
         // The larger of palm length and stretched palm width, so tilting the hand matters less.
         let scale = dist(pts[WRIST], pts[MIDDLE_MCP])
             .max(1.3 * dist(pts[INDEX_MCP], pts[PINKY_MCP]))
             .max(1e-6);
-        Hand { pose: classify(&pts, scale, before, limits), pts, scale, aspect }
+        Hand { pose: classify(&pts, scale, before, limits), pts, depth: landmarks.map(|l| l.2 * aspect), scale, aspect }
     }
     /// The same hand by other limits.
     pub fn again(&self, limits: &Limits, before: Pose) -> Hand { Hand { pose: classify(&self.pts, self.scale, before, limits), ..self.clone() } }
@@ -322,7 +326,7 @@ const HAND_PATIENCE: u8 = 6;
 const FACE_PATIENCE: u8 = 15;
 
 impl Scene {
-    pub fn next(&self, hands: &[[Point; 21]], face: Option<Face>, aspect: f32) -> Scene {
+    pub fn next(&self, hands: &[[Landmark; 21]], face: Option<Face>, aspect: f32) -> Scene {
         let mut found: Vec<Hand> = vec![];
         for l in hands {
             let mut h = Hand::with(l, aspect, Pose::None, &self.limits);

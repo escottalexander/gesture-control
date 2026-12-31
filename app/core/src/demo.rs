@@ -15,7 +15,7 @@ pub struct Demo {
 
 /// The things on the Controls page worth showing.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Basic { TurnOn, TurnOff, Cursor, Click(ClickFinger), RightClick, TwoHands, Tilt, Scroll(ScrollWith) }
+pub enum Basic { TurnOn, TurnOff, Cursor, Click(ClickFinger), RightClick, TwoHands, Turn, Scroll(ScrollWith) }
 
 /// Each demonstration repeats this often, in seconds.
 pub const LOOP: f32 = 2.6;
@@ -138,14 +138,21 @@ pub fn basic(b: Basic, t: f32) -> Demo {
             Demo { hands: vec![hand(&h3::pinch(), here, SIZE)], faint: vec![],
                    caption: "Pinch thumb and index together and move your hand. Let go to stop.".into() }
         }
-        // Level, over to one side, level, over to the other.
-        Basic::Tilt => {
-            let lean = 24.0 * (ramp(u, 0.12, 0.24) - ramp(u, 0.4, 0.5) - ramp(u, 0.58, 0.7) + ramp(u, 0.86, 0.96));
+        // Straight, turned to one side around the pole, straight, turned to the other.
+        Basic::Turn => {
+            let turn = 36.0 * (ramp(u, 0.12, 0.24) - ramp(u, 0.4, 0.5) - ramp(u, 0.58, 0.7) + ramp(u, 0.86, 0.96));
             let mut spec = h3::pinch();
-            spec.turn[2].1 = -lean;
-            let way = if u < 0.54 { 1.0 } else { -1.0 };
-            Demo { hands: vec![hand(&spec, at, SIZE)], faint: if lean.abs() > 10.0 { arrow((0.5 - 0.16 * way, 0.12), (0.5 + 0.16 * way, 0.12)) } else { vec![] },
-                   caption: "While pinching, tilt your hand to one side like a dial. The cursor goes that way, faster the further you tilt. Level again, it stops.".into() }
+            spec.turn[0].1 = turn - 12.0;
+            // The pole, and an arrow going round the front of it.
+            let mut faint = vec![vec![(at.0, 0.02), (at.0, 0.1)], vec![(at.0, 0.9), (at.0, 0.98)]];
+            if turn.abs() > 12.0 {
+                let round = |f: f32| { let a = turn.signum() * (-1.1 + 2.2 * f); (at.0 + 0.2 * a.sin(), 0.05 + 0.07 * a.cos()) };
+                let (from, to) = (round(0.85), round(1.0));
+                faint.push((0..=12).map(|k| round(k as f32 / 12.0)).collect());
+                faint.push(arrow(from, to).remove(1));
+            }
+            Demo { hands: vec![hand(&spec, at, SIZE)], faint,
+                   caption: "While pinching, turn your hand to the right or left, as if around a pole standing up through it. The cursor goes that way, faster the further you turn. Turn back and it stops.".into() }
         }
         Basic::Click(f) => {
             let touch = ramp(u, 0.35, 0.45) - ramp(u, 0.6, 0.7);

@@ -1,6 +1,6 @@
 //! MediaPipe's hand and face landmarkers through its C interface, loaded at runtime.
 //! Struct layouts follow mediapipe 1.4.0; the library ships with the app so the two always match.
-use gesture_core::poses::{Face, Point};
+use gesture_core::poses::{Face, Landmark as Mark, Point};
 use libloading::Library;
 use std::ffi::{CStr, CString, c_char, c_float, c_int, c_void};
 use std::{path::Path, ptr};
@@ -131,8 +131,8 @@ impl Landmarker {
         self.image(|h, e| unsafe { (self.from_file)(p.as_ptr(), h, e) })
     }
 
-    /// Landmarks for each hand, as fractions of the image's width and height.
-    pub fn detect(&mut self, image: &Image, seconds: f64) -> Result<Vec<[Point; 21]>, String> {
+    /// Landmarks for each hand, as fractions of the image's width and height; depth as a fraction of the width.
+    pub fn detect(&mut self, image: &Image, seconds: f64) -> Result<Vec<[Mark; 21]>, String> {
         self.last_ms = (self.last_ms + 1).max((seconds * 1000.0) as i64); // must always increase
         unsafe {
             let mut result: HandResult = std::mem::zeroed();
@@ -142,7 +142,7 @@ impl Landmarker {
             let mut hands = vec![];
             for i in 0..result.hands_count as usize {
                 let l = &*result.hands.add(i);
-                if l.count == 21 { hands.push(std::array::from_fn(|k| { let p = &*l.items.add(k); (p.x, p.y) })) }
+                if l.count == 21 { hands.push(std::array::from_fn(|k| { let p = &*l.items.add(k); (p.x, p.y, p.z) })) }
             }
             (self.close_result)(&mut result);
             Ok(hands)

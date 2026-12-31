@@ -335,7 +335,7 @@ pub struct Controls {
     pub steady_walk: bool,
     /// 0 follows every movement, 1 is the steadiest.
     pub steadiness: f32,
-    /// While holding the cursor, tilting your hand left or right moves it on that way.
+    /// While holding the cursor, turning your hand left or right, around an upright pole, moves it on that way.
     pub turn_cursor: bool,
 }
 impl Default for Controls {
@@ -378,7 +378,7 @@ pub struct Motion {
     pub scroll_speed: f32,
     /// Screen points the cursor moves per palm length.
     pub cursor_speed: f32,
-    /// Screen points a second the cursor goes with your hand tilted as far as is comfortable.
+    /// Screen points a second the cursor goes with your hand turned as far as is comfortable.
     pub turn_speed: f32,
 }
 impl Motion {

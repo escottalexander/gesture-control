@@ -55,7 +55,26 @@ struct Key { t: f32, at: P, size: f32, bend: [[f32; 3]; 4], thumb: h3::Thumb, /*
 pub struct Trial { pub kind: &'static str, pub want: Vec<Gesture>, /** When the first wanted sweep began. */ pub onset: f32, pub frames: Vec<Frame>, pub person: Person }
 
 /// A movement being put together.
-struct Script { p: Person, keys: Vec<Key>, t: f32, /** A shape held as it is, turns and all. */ still: Option<Spec>, /** Where the thumb goes, for the keys that follow. */ thumb: h3::Thumb, /** The head moves about, and a hand resting on it goes along. */ head: Option<Head>, /** The hand rests on the head, from the next key on. */ resting: bool }
+struct Script { p: Person, keys: Vec<Key>, t: f32, /** A shape held as it is, turns and all. */ still: Option<Spec>, /** Where the thumb goes, for the keys that follow. */ thumb: h3::Thumb, /** The head moves about, and a hand resting on it goes along. */ head: Option<Head>, /** The hand rests on the head, from the next key on. */ resting: bool, /** Depth is seen too, this well. */ eye: Option<Eye> }
+
+/// How well the camera sees a hand turn around an upright pole, as measured on filmed hands and drawn ones.
+#[derive(Clone, Copy, Debug)]
+pub struct Eye {
+    /// How much of a turn it sees, and how much a sideways lean looks like one.
+    gain: f32, lean: f32,
+    /// How far off it is, in degrees, differently in every place. Not when the hand stays put.
+    off: f32, places: [f32; 4],
+    /// The hand's turn and lean it's right about.
+    yaw: f32, roll: f32,
+}
+impl Eye {
+    fn any(yaw: f32, roll: f32, d: &mut Dice) -> Eye { Eye { gain: d.between(0.75, 1.2), lean: d.between(-0.4, 0.4), off: d.between(1.5, 5.0), places: [d.between(0.0, 6.28), d.between(0.0, 6.28), d.between(0.8, 2.0), d.between(0.8, 2.0)], yaw, roll } }
+    /// How much further it seems to be turned than it is, in degrees. `at` is in hand sizes.
+    fn error(&self, yaw: f32, roll: f32, at: P) -> f32 {
+        let [a, b, m, n] = self.places;
+        (self.gain - 1.0) * (yaw - self.yaw) + self.lean * (roll - self.roll) + self.off * ((m * at.0 + a).sin() + (n * at.1 + b).sin()) / 1.4
+    }
+}
 
 /// Someone sitting there for a while: the head sways and shifts, and a hand on it hides the face now and then.
 #[derive(Clone, Copy)]
@@ -77,7 +96,7 @@ const POINTING: [[f32; 3]; 4] = [[8.0, 12.0, 6.0], CURLED, CURLED, CURLED];
 const HALF: [[f32; 3]; 4] = [[10.0, 20.0, 10.0], [30.0, 50.0, 30.0], [55.0, 75.0, 45.0], [65.0, 80.0, 45.0]];
 
 impl Script {
-    fn new(p: Person) -> Script { Script { p, keys: vec![], t: 0.0, still: None, thumb: h3::THUMB_OUT, head: None, resting: false } }
+    fn new(p: Person) -> Script { Script { p, keys: vec![], t: 0.0, still: None, thumb: h3::THUMB_OUT, head: None, resting: false, eye: None } }
     fn spec(bend: [[f32; 3]; 4], thumb: h3::Thumb, turn: [f32; 3]) -> Spec { Spec::new(bend, 0.7, thumb).turned([(0, turn[1]), (1, turn[2]), (2, turn[0])]) }
     fn key(&mut self, after: f32, at: P, size: f32, bend: [[f32; 3]; 4], turn: [f32; 3]) -> &mut Self {
         self.t += after;
@@ -114,9 +133,15 @@ impl Script {
             let at = match self.head { Some(h) => { let (off, lean) = h.at(t); self.along(at, off, lean, mix(a.on, b.on)) } None => at };
             let speed = before.map_or(0.0, |q: P| (at.0 - q.0).hypot(at.1 - q.1) * 30.0 / size);
             before = Some(at);
-            let pose = h3::pose(&spec);
-            let (pts, depth) = h3::project(&pose);
             let side = self.p.side();
+            let mut pose = h3::pose(&spec);
+            if let Some(eye) = self.eye {
+                // A hand off to one side is seen from its other side, as if it were turned.
+                let view = side * ((at.0 - ASPECT / 2.0) / 1.27).atan().to_degrees();
+                let (sin, cos) = (view + eye.error(spec.turn[1].1, spec.turn[2].1, (at.0 / size, at.1 / size))).to_radians().sin_cos();
+                for q in &mut pose { *q = [q[0] * cos + q[2] * sin, q[1], q[2] * cos - q[0] * sin] }
+            }
+            let (pts, depth) = h3::project(&pose);
             if let Some(h) = self.head { if hidden > 0 { hidden -= 1 } else if a.on > 0.5 && d.chance(h.hides) { hidden = d.between(5.0, 120.0) as i32 } }
             // The tracker's own wander, which lasts a few frames, and each point's jitter, worse when blurred.
             drift = (0.8 * drift.0 + 0.006 * d.bell(), 0.8 * drift.1 + 0.006 * d.bell());
@@ -134,9 +159,11 @@ impl Script {
                 let y = at.1 + (pts[k].1 * near * shorten + drift.1 + rough * d.bell()) * size;
                 raw.extend([1.0 - x / ASPECT, y]);
             }
+            let behind: Vec<f32> = if self.eye.is_some() { (0..21).map(|k| ((depth[0] - depth[k]) + 2.0 * rough * d.bell()) * size / ASPECT).collect() } else { vec![] };
             let visible = (0..21).filter(|k| (-0.02..1.02).contains(&raw[2 * k]) && (-0.02..1.05).contains(&raw[2 * k + 1])).count();
             let hands = if visible >= 13 && lost == 0 && a.seen { vec![(raw, false)] } else { vec![] };
-            out.push(Frame { t: t as f64, aspect: ASPECT, hands, face: if hidden > 0 { None } else { Some(self.face(t, sway)) } });
+            let depth = if behind.is_empty() || hands.is_empty() { vec![] } else { vec![behind] };
+            out.push(Frame { t: t as f64, aspect: ASPECT, hands, depth, face: if hidden > 0 { None } else { Some(self.face(t, sway)) } });
             t += 1.0 / 30.0 * d.between(0.92, 1.08);
         }
         out
@@ -537,94 +564,107 @@ pub fn real(p: Person, kind: &'static str, place: Place, d: &mut Dice) -> Trial 
     Trial { kind, want: vec![], onset, frames, person: p }
 }
 
-/// How someone holds the cursor and tilts their hand, in degrees and palm lengths.
+/// How someone holds the cursor and turns their hand, in degrees and palm lengths.
 #[derive(Clone, Copy, Debug)]
-pub struct Tilter {
-    /// How far they tilt when they mean it, towards the thumb and the little finger. Wrists bend about 20 and 30
-    /// degrees that way at most without strain.
+pub struct Turner {
+    /// How far they turn when they mean it, towards the body and away from it.
     pub inward: f32, pub outward: f32,
-    /// Leans the hand rests at.
-    pub rest: f32,
-    /// How much of an arm's sideways swing comes from the elbow, tilting the hand along: 0 to 1; and its forearm.
+    /// How the hand rests: turned in towards the body, and leaning over.
+    pub yaw: f32, pub lean: f32,
+    /// How much of an arm's sideways swing comes from the elbow, turning the hand along: 0 to 1; and its forearm.
     pub elbow: f32, pub forearm: f32,
-    /// How loosely the wrist hangs: how far it tilts, turns and nods by itself from one move to the next.
+    /// How loosely the wrist hangs: how far it turns, leans and nods by itself from one move to the next.
     pub loose: f32,
 }
-impl Tilter {
-    pub fn any(d: &mut Dice) -> Tilter { Tilter { inward: d.between(14.0, 24.0), outward: d.between(19.0, 34.0), rest: d.between(-14.0, 14.0), elbow: d.between(0.0, 1.0), forearm: d.between(2.5, 3.1), loose: d.between(1.0, 6.0) } }
+impl Turner {
+    pub fn any(d: &mut Dice) -> Turner { Turner { inward: d.between(28.0, 50.0), outward: d.between(28.0, 45.0), yaw: d.between(-40.0, 5.0), lean: d.between(-14.0, 14.0), elbow: d.between(0.0, 1.0), forearm: d.between(2.5, 3.1), loose: d.between(1.0, 6.0) } }
 }
 
-/// Holding the cursor. `ORDINARY` mustn't count as tilting the hand; the rest are meant.
-pub const ORDINARY: [&str; 4] = ["pointing about", "far and fast", "drifting off", "clicking"];
-pub const TILTS: [&str; 4] = ["tilt out", "tilt in", "reach and tilt", "tilt on the way"];
+/// Holding the cursor. `ORDINARY` mustn't count as turning the hand; the rest are meant.
+pub const ORDINARY: [&str; 6] = ["pointing about", "far and fast", "drifting off", "clicking", "to the edge", "leaning over"];
+pub const TURNS: [&str; 4] = ["turn out", "turn in", "reach and turn", "turn on the way"];
 
-/// `tilts` are the moments a tilt begins, begins to go back, and is level again, and which way it goes: 1 is right.
-pub struct Held { pub frames: Vec<Frame>, pub tilts: Vec<(f32, f32, f32, f32)>, pub from: f32 }
+/// `turns` are the moments a turn begins, begins to go back, and is over, and which way it goes: 1 is right.
+pub struct Held { pub frames: Vec<Frame>, pub turns: Vec<(f32, f32, f32, f32)>, pub from: f32 }
 
-pub fn cursor(p: Person, w: Tilter, kind: &str, d: &mut Dice) -> Held {
+/// How a hand is held: turned away from the body, leaning over to the little finger's side, and nodding, in degrees.
+#[derive(Clone, Copy)]
+struct Hold { yaw: f32, lean: f32, nod: f32 }
+
+pub fn cursor(p: Person, w: Turner, kind: &str, d: &mut Dice) -> Held {
     let mut s = Script::new(p);
+    s.eye = Some(Eye::any(w.yaw, -w.lean, d));
     let (ring, size) = (h3::pinch(), p.near_size());
     let home = (p.head.0 + p.side() * d.between(0.5, 1.1) * p.face, (p.head.1 + d.between(0.4, 1.1) * p.face).min(0.72));
-    // From where the wrist is and how the hand leans (little finger's side positive) to a key.
-    let put = |s: &mut Script, after: f32, wrist: P, lean: f32, wobble: (f32, f32), bend: [[f32; 3]; 4]| {
-        let (sin, cos) = (-lean).to_radians().sin_cos();
-        let at = (wrist.0 - p.side() * 0.5 * sin * size, wrist.1 - 0.5 * cos * size);
-        s.key(after, at, size, bend, [-lean, -8.0 + wobble.0, -25.0 + wobble.1]);
+    let put = |s: &mut Script, after: f32, wrist: P, h: Hold| {
+        let (sin, cos) = (-h.lean).to_radians().sin_cos();
+        // The pole goes through the forearm, a little behind the palm.
+        let at = (wrist.0 - p.side() * (0.5 * sin - 0.12 * h.yaw.to_radians().sin()) * size, wrist.1 - 0.5 * cos * size);
+        s.key(after, at, size, ring.fingers, [-h.lean, -8.0 + h.nod, h.yaw]);
     };
     let base = (home.0, home.1 + 0.5 * size);
-    // An arm swinging out (its own side positive) from the elbow leans the hand out too.
-    // Not quite the same share of it each time.
-    let swing = |x: f32, d: &mut Dice| (w.elbow + d.between(-0.25, 0.25)).clamp(0.0, 1.0) * (x / w.forearm).atan().to_degrees();
-    s.start_below(home.0, ring.fingers, [-w.rest, -30.0, -25.0]);
+    // An arm swinging out (its own side positive) from the elbow turns the hand out too, or leans it over if the
+    // forearm stands upright. Not quite the same share of it each time.
+    let swing = |x: f32, d: &mut Dice| {
+        let (far, share) = ((x / w.forearm).atan().to_degrees(), (w.elbow + d.between(-0.25, 0.25)).clamp(0.0, 1.0));
+        Hold { yaw: w.yaw + share * far, lean: w.lean + 0.7 * (1.0 - share) * far, nod: 0.0 }
+    };
+    s.start_below(home.0, ring.fingers, [-w.lean, -30.0, w.yaw]);
     s.thumb = ring.thumb;
-    put(&mut s, d.between(0.4, 0.6), base, w.rest + d.between(-2.0, 2.0), (0.0, 0.0), ring.fingers);
+    put(&mut s, d.between(0.4, 0.6), base, Hold { yaw: w.yaw + d.between(-2.0, 2.0), lean: w.lean, nod: 0.0 });
     s.hold(d.between(0.3, 0.6));
     let from = s.t;
-    let (mut tilts, mut touches) = (vec![], vec![]);
-    if TILTS.contains(&kind) {
+    let (mut turns, mut touches) = (vec![], vec![]);
+    if TURNS.contains(&kind) {
         // Pointing about a little first.
         for x in [d.between(0.4, 1.2), d.between(-1.2, -0.4), d.between(0.3, 1.2), d.between(-1.0, 1.0), 0.0] {
-            let lean = w.rest + swing(x, d) + d.between(-0.5, 0.5) * w.loose;
-            put(&mut s, d.between(0.4, 0.9), (base.0 + p.side() * x * size, base.1 + d.between(-0.3, 0.3) * size), lean, (0.0, 0.0), ring.fingers);
+            let mut h = swing(x, d);
+            h.yaw += d.between(-0.8, 0.8) * w.loose;
+            put(&mut s, d.between(0.4, 0.9), (base.0 + p.side() * x * size, base.1 + d.between(-0.3, 0.3) * size), h);
             s.hold(d.between(0.3, 0.8));
         }
-    }
-    match kind {
-        "tilt out" | "tilt in" | "reach and tilt" | "tilt on the way" => {
-            let (mut x, mut go, mut lean) = (0.0f32, 0.0f32, 0.0);
-            // Tilting before the arm has got there, the way it's going.
-            if kind == "tilt on the way" { go = d.between(0.3, 1.2) * if d.chance(0.5) { 1.0 } else { -1.0 } }
-            if kind == "reach and tilt" { x = d.between(0.4, 1.3) * if d.chance(0.5) { 1.0 } else { -1.0 }; lean = swing(x, d); put(&mut s, d.between(0.4, 0.8), (base.0 + p.side() * x * size, base.1 + d.between(-0.4, 0.3) * size), w.rest + lean, (0.0, 0.0), ring.fingers); s.hold(d.between(0.1, 0.5)); }
-            // On the way they were going, or either way.
-            let out = match kind { "tilt out" => true, "tilt in" => false, _ => x + go > 0.0 };
-            let far = if out { w.outward } else { -w.inward } * d.between(0.85, 1.1);
-            let level = w.rest + if go == 0.0 { lean } else { swing(go, d) };
-            let here = (base.0 + p.side() * (x + go) * size, s.keys.last().unwrap().at.1 + 0.5 * size);
-            let begun = s.t;
-            put(&mut s, d.between(0.2, 0.45), here, level + far, (d.between(-6.0, 6.0), d.between(-10.0, 10.0)), ring.fingers);
-            s.hold(d.between(0.5, 1.6));
-            let back = s.t;
-            put(&mut s, d.between(0.15, 0.35), here, level + d.between(-3.0, 3.0), (0.0, 0.0), ring.fingers);
-            tilts.push((begun, back, s.t, if out { p.side() } else { -p.side() }));
-            s.hold(1.0);
-        }
-        _ => {
-            let mut rest = w.rest;
-            while s.t < from + 20.0 {
-                let far = if kind == "far and fast" { 1.8 } else if kind == "clicking" { 0.7 } else { 1.2 };
-                let (x, y) = (d.between(-far, far), d.between(-0.5 * far, 0.35 * far));
-                if kind == "drifting off" { rest = (rest + d.between(-4.0, 4.0)).clamp(w.rest - 9.0, w.rest + 9.0) }
-                let lean = rest + swing(x, d) + d.between(-w.loose, w.loose) + d.between(0.0, 4.0) * y;
-                let to = (base.0 + p.side() * x * size, base.1 + y * size);
-                let wobble = (d.between(-2.0, 2.0) * w.loose, d.between(-3.0, 3.0) * w.loose);
-                put(&mut s, if kind == "far and fast" { d.between(0.25, 0.5) } else { d.between(0.35, 1.1) }, to, lean, wobble, ring.fingers);
-                s.hold(d.between(0.05, 0.9));
-                if kind == "clicking" {
-                    // The little finger comes over to the pinch and goes back; the hand rocks a little with it.
-                    touches.push(s.t);
-                    put(&mut s, 0.14, to, lean + d.between(-3.0, 3.0), wobble, ring.fingers); s.hold(0.08);
-                    put(&mut s, 0.16, to, lean, wobble, ring.fingers); s.hold(0.25);
-                }
+        let (mut x, mut go, mut h) = (0.0f32, 0.0f32, Hold { yaw: w.yaw, lean: w.lean, nod: 0.0 });
+        // Turning before the arm has got there, the way it's going.
+        if kind == "turn on the way" { go = d.between(0.3, 1.2) * if d.chance(0.5) { 1.0 } else { -1.0 } }
+        if kind == "reach and turn" { x = d.between(0.4, 1.3) * if d.chance(0.5) { 1.0 } else { -1.0 }; h = swing(x, d); put(&mut s, d.between(0.4, 0.8), (base.0 + p.side() * x * size, base.1 + d.between(-0.4, 0.3) * size), h); s.hold(d.between(0.1, 0.5)); }
+        // On the way they were going, or either way.
+        let out = match kind { "turn out" => true, "turn in" => false, _ => x + go > 0.0 };
+        let far = if out { w.outward } else { -w.inward } * d.between(0.85, 1.1);
+        if go != 0.0 { h = swing(go, d) }
+        let here = (base.0 + p.side() * (x + go) * size, base.1);
+        let begun = s.t;
+        put(&mut s, d.between(0.2, 0.45), here, Hold { yaw: h.yaw + far, lean: h.lean + d.between(-10.0, 10.0), nod: d.between(-6.0, 6.0) });
+        s.hold(d.between(0.5, 1.6));
+        let back = s.t;
+        put(&mut s, d.between(0.15, 0.35), here, Hold { yaw: h.yaw + d.between(-5.0, 5.0), ..h });
+        turns.push((begun, back, s.t, if out { p.side() } else { -p.side() }));
+        s.hold(1.0);
+    } else {
+        let mut rest = 0.0;
+        while s.t < from + 20.0 {
+            let far = match kind { "far and fast" => 1.8, "clicking" => 0.7, _ => 1.2 };
+            let (mut x, y) = (d.between(-far, far), d.between(-0.5 * far, 0.35 * far));
+            // As far as the picture goes, out to the hand's own side.
+            if kind == "to the edge" && d.chance(0.5) { x = ((if p.right_handed { ASPECT - base.0 } else { base.0 }) / size - 0.75).clamp(0.5, 3.5) }
+            if kind == "drifting off" { rest = (rest + d.between(-6.0, 6.0)).clamp(-14.0, 14.0) }
+            let mut h = swing(x, d);
+            h.yaw += rest + 1.5 * d.between(-w.loose, w.loose);
+            h.lean += d.between(-w.loose, w.loose) + d.between(0.0, 4.0) * y;
+            h.nod = d.between(-2.0, 2.0) * w.loose;
+            let to = (base.0 + p.side() * x * size, base.1 + y * size);
+            put(&mut s, if kind == "far and fast" { d.between(0.25, 0.5) } else { d.between(0.35, 1.1) }, to, h);
+            s.hold(d.between(0.05, 0.9));
+            if kind == "clicking" {
+                // The little finger comes over to the pinch and goes back; the hand rocks a little with it.
+                touches.push(s.t);
+                put(&mut s, 0.14, to, Hold { yaw: h.yaw + d.between(-4.0, 4.0), lean: h.lean + d.between(-3.0, 3.0), ..h }); s.hold(0.08);
+                put(&mut s, 0.16, to, h); s.hold(0.25);
+            }
+            if kind == "leaning over" {
+                // Like turning a dial, as far as the wrist goes.
+                let over = d.between(18.0, 32.0) * if d.chance(0.5) { 1.0 } else { -0.7 };
+                put(&mut s, d.between(0.2, 0.45), to, Hold { lean: h.lean + over, yaw: h.yaw + d.between(-4.0, 4.0), ..h }); s.hold(d.between(0.3, 1.2));
+                put(&mut s, d.between(0.15, 0.35), to, h); s.hold(0.3);
             }
         }
     }
@@ -643,20 +683,18 @@ pub fn cursor(p: Person, w: Tilter, kind: &str, d: &mut Dice) -> Held {
             for (i, along) in [(18, 0.4), (19, 0.75), (20, 0.96)] { let q = &mut v[2 * i + k]; *q += near * (knuckle + along * (to - knuckle) - *q) }
         }
     }
-    Held { frames, tilts, from }
+    Held { frames, turns, from }
 }
 
-/// Pinching, then tilting as far as feels easy to one side and the other, as asked for when fitting.
-pub fn both_ways(p: Person, w: Tilter, d: &mut Dice) -> Vec<Frame> {
+/// Pinching, then turning as far as feels easy to one side and the other, as asked for when fitting.
+pub fn both_ways(p: Person, w: Turner, d: &mut Dice) -> Vec<Frame> {
     let mut s = Script::new(p);
+    s.eye = Some(Eye { gain: 1.0, ..Eye::any(w.yaw, -w.lean, d) });
     let (ring, size) = (h3::pinch(), p.near_size());
-    let wrist = (p.head.0 + p.side() * 0.7 * p.face, (p.head.1 + 0.7 * p.face).min(0.72) + 0.5 * size);
+    let at = (p.head.0 + p.side() * 0.7 * p.face, (p.head.1 + 0.7 * p.face).min(0.72));
     s.thumb = ring.thumb;
-    let mut to = |s: &mut Script, after: f32, lean: f32| {
-        let lean = lean + d.between(-1.5, 1.5);
-        let (sin, cos) = (-lean).to_radians().sin_cos();
-        s.key(after, (wrist.0 - p.side() * 0.5 * sin * size, wrist.1 - 0.5 * cos * size), size, ring.fingers, [-lean, -8.0, -25.0]);
-    };
-    for (after, lean, hold) in [(0.0, 0.0, 0.9), (0.4, w.outward, 0.5), (0.5, 0.0, 0.2), (0.4, -w.inward, 0.5), (0.4, 0.0, 1.5)] { to(&mut s, after, w.rest + lean); s.hold(hold); }
+    for (after, turn, hold) in [(0.0, 0.0, 0.9), (0.4, w.outward, 0.5), (0.5, 0.0, 0.2), (0.4, -w.inward, 0.5), (0.4, 0.0, 1.5)] {
+        s.key(after, at, size, ring.fingers, [-w.lean, -8.0, w.yaw + turn + d.between(-1.5, 1.5)]).hold(hold);
+    }
     s.frames(d)
 }

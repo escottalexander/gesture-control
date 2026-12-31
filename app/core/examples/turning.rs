@@ -1,5 +1,5 @@
-//! Holding the cursor with made-up hands: how often ordinary movement passes for tilting the hand, and how well
-//! tilting it works. cargo run --release -p gesture-core --example turning -- [people] [seed]
+//! Holding the cursor with made-up hands: how often ordinary movement passes for turning the hand, and how well
+//! turning it works. cargo run --release -p gesture-core --example turning -- [people] [seed]
 #[path = "../tests/moves/mod.rs"]
 #[allow(dead_code)]
 mod moves;
@@ -36,7 +36,7 @@ fn main() {
     let arg = |i: usize, d: u64| std::env::args().nth(i).and_then(|v| v.parse().ok()).unwrap_or(d);
     let (people, seed) = (arg(1, 200), arg(2, 1));
     let config = Config::default();
-    let who = |n: u64, k: usize| { let mut d = Dice::new(seed + 1000 * n + k as u64); (Person::any(&mut d), Tilter::any(&mut d), d) };
+    let who = |n: u64, k: usize| { let mut d = Dice::new(seed + 1000 * n + k as u64); (Person::any(&mut d), Turner::any(&mut d), d) };
     println!("{:<18}{:>10}{:>14}{:>16}", "Ordinary", "people", "times a min", "points a min");
     for (k, kind) in ORDINARY.into_iter().enumerate() {
         let (mut some, mut times, mut points, mut minutes) = (0, 0, 0.0, 0.0);
@@ -61,15 +61,17 @@ fn main() {
         clicked = (clicked.0 + clicks(&h, &config), clicked.1 + clicks(&h, &before));
         if !a.iter().any(|e| e.1) { clean += 1; same += (a == b) as usize }
     } }
-    println!("Without a tilt, the cursor went exactly as with tilting off in {same} of {clean} recordings. Clicks: {} with it, {} without.", clicked.0, clicked.1);
-    println!("\n{:<18}{:>8}{:>10}{:>10}{:>12}{:>14}{:>14}{:>12}{:>12}{:>10}", "Meant", "missed", "half by", "95% by", "points/s", "stops: half", "95%", "wrong way", "slip: half", "95%");
-    for (k, kind) in TILTS.into_iter().enumerate() {
+    println!("Without a turn, the cursor went exactly as with turning off in {same} of {clean} recordings. Clicks: {} with it, {} without.", clicked.0, clicked.1);
+    println!("\n{:<18}{:>8}{:>10}{:>10}{:>12}{:>14}{:>14}{:>12}{:>12}{:>10}{:>8}", "Meant", "missed", "half by", "95% by", "points/s", "stops: half", "95%", "wrong way", "slip: half", "95%", "clicks");
+    for (k, kind) in TURNS.into_iter().enumerate() {
+        let mut clicked = 0;
         let (mut missed, mut wrong, mut late, mut rate, mut over, mut slip) = (0, 0, vec![], vec![], vec![], vec![]);
         for n in 0..people {
             let (p, w, mut d) = who(n, k + 10);
             let h = cursor(p, w, kind, &mut d);
             let all = play(&h, &config);
-            let (from, back, level, way) = h.tilts[0];
+            clicked += clicks(&h, &config);
+            let (from, back, level, way) = h.turns[0];
             // What the hand itself moved the cursor by, there and back.
             slip.push(all.iter().filter(|e| !e.1 && e.0 >= from && e.0 < level + 0.5).map(|e| e.2).sum::<f32>().abs());
             let v: Vec<_> = all.into_iter().filter(|e| e.1).collect();
@@ -83,6 +85,6 @@ fn main() {
         }
         for v in [&mut late, &mut rate, &mut over, &mut slip] { v.sort_by(f32::total_cmp) }
         let at = |v: &Vec<f32>, q: f32| v.get(((v.len() as f32 - 1.0) * q) as usize).copied().unwrap_or(0.0);
-        println!("{kind:<18}{:>7.1}%{:>8.2} s{:>8.2} s{:>12.0}{:>12.2} s{:>12.2} s{:>11.1}%{:>12.0}{:>10.0}", 100.0 * missed as f32 / people as f32, at(&late, 0.5), at(&late, 0.95), at(&rate, 0.5), at(&over, 0.5), at(&over, 0.95), 100.0 * wrong as f32 / people as f32, at(&slip, 0.5), at(&slip, 0.95));
+        println!("{kind:<18}{:>7.1}%{:>8.2} s{:>8.2} s{:>12.0}{:>12.2} s{:>12.2} s{:>11.1}%{:>12.0}{:>10.0}{:>8}", 100.0 * missed as f32 / people as f32, at(&late, 0.5), at(&late, 0.95), at(&rate, 0.5), at(&over, 0.5), at(&over, 0.95), 100.0 * wrong as f32 / people as f32, at(&slip, 0.5), at(&slip, 0.95), clicked);
     }
 }

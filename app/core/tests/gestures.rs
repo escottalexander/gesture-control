@@ -60,7 +60,7 @@ impl H {
         if self.loose { (p[19], p[20]) = ((0.33, -0.85), (0.35, -0.95)) }
         if self.level { for q in &mut p { q.1 = 0.5 + 0.3 * (q.1 - 0.5) } }
         let flip = if self.down { -1.0 } else { 1.0 };
-        Hand::new(&p.map(|(x, y)| (1.0 - (self.x + x * self.size / ASPECT), self.y + flip * y * self.size)), ASPECT, Pose::None)
+        Hand::new(&p.map(|(x, y)| (1.0 - (self.x + x * self.size / ASPECT), self.y + flip * y * self.size, 0.0)), ASPECT, Pose::None)
     }
 }
 
@@ -88,6 +88,9 @@ fn face_behind(bob: f32) -> Face {
     f.height *= 0.875;
     f
 }
+
+/// As the camera gives it, without depth.
+fn flat(p: &[Point; 21]) -> [Landmark; 21] { p.map(|(x, y)| (1.0 - x / ASPECT, y, 0.0)) }
 
 /// Plays hands to a controller at 30 fps, acting as the Mac: Hex always hears "hello there".
 struct Player { face: Option<Face>, scene: Scene, c: Controller, now: f64, events: Vec<Event>, log: Vec<Effect>, front: String }
@@ -118,7 +121,7 @@ impl Player {
     fn step(&mut self, h: Option<H>) { self.step2(h, None) }
     fn step2(&mut self, a: Option<H>, b: Option<H>) {
         self.now += 1.0 / 30.0;
-        let raw: Vec<[Point; 21]> = [a, b].into_iter().flatten().map(|h| h.hand().pts.map(|(x, y)| (1.0 - x / ASPECT, y))).collect();
+        let raw: Vec<[Landmark; 21]> = [a, b].into_iter().flatten().map(|h| flat(&h.hand().pts)).collect();
         self.scene = self.scene.next(&raw, self.face.clone(), ASPECT);
         for e in self.c.rec.update(&self.scene, self.now) {
             self.events.push(e);
@@ -849,7 +852,7 @@ fn every_gesture_has_a_demonstration_that_fits() {
 fn samples_round_trip() {
     use gesture_core::capture::Frame;
     let mut s = Scene::default();
-    s = s.next(&[PINCH.hand().pts.map(|(x, y)| (1.0 - x / ASPECT, y))], Some(face(0.0)), ASPECT);
+    s = s.next(&[flat(&PINCH.hand().pts)], Some(face(0.0)), ASPECT);
     let f = Frame::parse(&Frame::of(1.5, &s).line()).unwrap();
     let again = Scene::default().next(&f.raw_hands(), f.face(), f.aspect);
     assert_eq!(again.hand.as_ref().map(|h| h.pose), Some(Pose::Pinch));

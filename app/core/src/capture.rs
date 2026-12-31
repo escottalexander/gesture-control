@@ -1,6 +1,6 @@
 //! Recordings of what the camera saw, one frame per line, to study gestures that are missed.
 //! Only the tracked points are kept: never a picture.
-use crate::poses::{Face, Hand, Point, Scene};
+use crate::poses::{Face, Hand, Landmark, Point, Scene};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -10,6 +10,9 @@ pub struct Frame {
     pub aspect: f32,
     /// Each hand as the camera gave it: 21 points, x then y, and whether it was pinching.
     pub hands: Vec<(Vec<f32>, bool)>,
+    /// How far behind its wrist each point of each hand is. Not in recordings from before 0.9.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depth: Vec<Vec<f32>>,
     /// The face's points, x then y, and its expressions.
     pub face: Option<(Vec<f32>, Vec<f32>)>,
 }
@@ -26,12 +29,14 @@ impl Frame {
             t: (t * 1000.0).round() / 1000.0,
             aspect,
             hands: hands.iter().map(|h| (h.pts.iter().flat_map(|p| raw(p, h.aspect)).collect(), h.pose == crate::poses::Pose::Pinch)).collect(),
+            depth: hands.iter().map(|h| h.depth.iter().map(|z| round(z / h.aspect)).collect()).collect(),
             face: scene.face.as_ref().map(|f| (f.pts.iter().flat_map(|p| raw(p, f.aspect)).collect(), f.expressions.iter().map(|v| round(*v)).collect())),
         }
     }
     /// The hands, as the camera gave them, for `Scene::next`.
-    pub fn raw_hands(&self) -> Vec<[Point; 21]> {
-        self.hands.iter().filter(|(v, _)| v.len() == 42).map(|(v, _)| std::array::from_fn(|i| (v[2 * i], v[2 * i + 1]))).collect()
+    pub fn raw_hands(&self) -> Vec<[Landmark; 21]> {
+        self.hands.iter().enumerate().filter(|(_, (v, _))| v.len() == 42)
+            .map(|(n, (v, _))| std::array::from_fn(|i| (v[2 * i], v[2 * i + 1], self.depth.get(n).and_then(|d| d.get(i)).copied().unwrap_or(0.0)))).collect()
     }
     pub fn face(&self) -> Option<Face> {
         let (v, e) = self.face.as_ref()?;

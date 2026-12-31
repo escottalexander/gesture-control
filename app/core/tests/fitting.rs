@@ -212,7 +212,7 @@ fn an_easygoing_pinch_gets_more_room() {
     let mut config = Config::default();
     for g in [Gesture::SwipeLeft, Gesture::SwipeRight, Gesture::SwipeUp, Gesture::SwipeDown, Gesture::Chin, Gesture::ThumbsUp, Gesture::ThumbsDown, Gesture::ThumbLeft] { config.tweaks.insert(g, Tweak { off: true, ..Tweak::default() }); }
     config.click_finger = gesture_core::config::ClickFinger::Middle;
-    config.controls.turn_cursor = false; // tilting has its own test
+    config.controls.turn_cursor = false; // turning has its own test
     assert_eq!(steps(&config), [REST, Ask::Pinch]);
     let mut widened = 0;
     for k in 0..12 {
@@ -280,12 +280,12 @@ fn resting_your_chin_can_be_added_without_recording_the_rest_again() {
 }
 
 #[test]
-fn how_far_your_hand_tilts_can_be_added_on_its_own() {
+fn how_far_your_hand_turns_can_be_added_on_its_own() {
     for (k, p) in moves::people(70_000, 6).into_iter().enumerate() {
-        let w = moves::Tilter { inward: 16.0, outward: 34.0, ..moves::Tilter::any(&mut moves::Dice::new(k as u64)) };
+        let w = moves::Turner { inward: 28.0, outward: 45.0, yaw: -15.0, ..moves::Turner::any(&mut moves::Dice::new(k as u64)) };
         let mut config = Config::default();
         (config.fit.in_front, config.fit.touch, config.fit.resting) = (Some(0.58), Some(0.38), Some(0.55));
-        let mut f = Fitting::just(&config, Ask::Tilt);
+        let mut f = Fitting::just(&config, Ask::Turn);
         let (mut now, mut scene, mut goes, mut problems) = (0.0, Scene::default(), 0, vec![]);
         while !f.done() {
             now += 1.0 / 30.0;
@@ -293,21 +293,21 @@ fn how_far_your_hand_tilts_can_be_added_on_its_own() {
             if !f.capturing() { continue }
             goes += 1;
             // The first time they only hold it.
-            let still = moves::Tilter { inward: 0.0, outward: 0.0, ..w };
+            let still = moves::Turner { inward: 0.0, outward: 0.0, ..w };
             let (frames, began) = (moves::both_ways(p, if goes == 1 { still } else { w }, &mut moves::Dice::new(goes)), now);
             for x in &frames { scene = scene.next(&x.raw_hands(), x.face(), x.aspect); now = began + x.t; f.update(&scene, now); if !f.capturing() { break } }
             problems.extend(f.problem().map(String::from));
             assert!(goes < 6, "{problems:?}");
         }
-        assert!(problems.len() == 1 && problems[0].contains("tilt both ways"), "{problems:?}");
+        assert!(problems.len() == 1 && problems[0].contains("turn both ways"), "{problems:?}");
         let fit = f.outcome().fit;
         assert_eq!((fit.in_front, fit.touch, fit.resting, fit.shapes), (Some(0.58), Some(0.38), Some(0.55), None));
-        let t = fit.turn.unwrap();
-        assert!((13.0..=15.0).contains(&t.inward) && (26.0..=31.0).contains(&t.outward), "{t:?}");
+        let t = fit.swivel.unwrap();
+        assert!((20.0..=30.0).contains(&t.inward) && (32.0..=46.0).contains(&t.outward), "{t:?}");
         assert_eq!(toml::from_str::<Fit>(&toml::to_string(&fit).unwrap()).unwrap(), fit);
     }
     // Not asked for by someone who has switched it off.
     let mut off = Config::default();
     off.controls.turn_cursor = false;
-    assert!(steps(&Config::default()).contains(&Ask::Tilt) && !steps(&off).contains(&Ask::Tilt));
+    assert!(steps(&Config::default()).contains(&Ask::Turn) && !steps(&off).contains(&Ask::Turn));
 }
